@@ -1,0 +1,468 @@
+# Engine · *Go With the Flow*
+
+> O coração do projeto: executar grafos de nós com execução durável. Nenhum passo perdido, nenhum efeito duplicado, nenhuma execução presa.
+
+## Princípios
+
+1. **O banco é a fonte da verdade.** O estado de uma execução nunca mora em memória entre passos.
+2. **Workers não têm estado.** Qualquer worker continua qualquer execução.
+3. **O núcleo é puro.** A lógica de "o que fazer em seguida" não acessa banco, fila nem rede.
+4. **Correção não depende de desligamento gracioso.** Lease, fencing token e idempotência garantem a correção; o graceful shutdown só reduz desperdício.
+5. **A engine pode ser lenta e correta, nunca rápida e errada.**
+
+## Definição contra execução
+
+```
+workflows            → o documento editável (rascunho)
+workflow_versions    → snapshot imutável e compilado do grafo, criado na publicação
+runs                 → uma execução, presa a uma versão
+step_executions      → um registro por passo: entrada, saída, erro, tentativa
+```
+
+Editar um workflow nunca afeta execuções em andamento. Migrar uma execução para uma versão nova só com um **mapeamento explícito de nós**, validado antes (é assim no Camunda e no Temporal). Opções para o usuário quando publica uma versão nova: manter as execuções na versão antiga (padrão) ou cancelar e disparar de novo na nova.
+
+## O núcleo puro
+
+```go
+type Command interface{ isCommand() }
+
+type RunAction struct {
+	NodeID         string
+	Action         ActionSpec
+	IdempotencyKey string // run_id:node_id
+}
+type Schedule struct {
+	NodeID string
+	At     time.Time
+}
+type Complete struct{}
+type Fail struct{ Reason string }
+
+func (RunAction) isCommand() {}
+func (Schedule) isCommand()  {}
+func (Complete) isCommand()  {}
+func (Fail) isCommand()      {}
+
+// Advance recebe o estado e devolve o novo estado e os comandos a executar.
+// Não acessa banco, fila, rede nem relógio: o "agora" entra como parâmetro.
+func Advance(g Graph, run RunState, in StepResult, now time.Time) (RunState, []Command)
+```
+
+- A interface fechada (`isCommand`) é a forma idiomática de representar um tipo soma em Go.
+- Padrão *functional core, imperative shell*: uma camada externa executa os comandos e persiste o resultado.
+- Ramificações, condições, esperas e retries são testados com testes de tabela comuns, sem mocks.
+
+## Contexto da execução
+
+Dois "contextos" diferentes coexistem e não devem ser confundidos:
+
+| | `context.Context` do Go | `RunContext` |
+|---|---|---|
+| Vive onde | Na memória, durante uma chamada | No Postgres |
+| Dura quanto | Um job (milissegundos a minutos) | A execução inteira (dias) |
+| Serve para | Cancelamento, timeout, trace id, logger | O gatilho e as saídas de cada passo |
+| Sobrevive a crash | Não | Sim |
+
+```go
+type RunContext struct {
+	RunID    string
+	Workflow WorkflowRef           // id + versão fixada
+	Trigger  cloudevents.Event     // o evento de entrada, imutável
+	Steps    map[string]StepResult // saída de cada nó, por node_id; só recebe adições
+	Meta     RunMeta               // tentativa, causalidade (raiz, profundidade), trace
+}
+
+type StepResult struct {
+	Status   StepStatus      // completed | skipped | failed
+	Output   json.RawMessage // validado contra o output schema do nó
+	Error    *StepError
+	Started  time.Time
+	Finished time.Time
+}
+```
+
+- Cada nó declara **o que lê** com expressões (`{{ trigger.data.customer.email }}`, `{{ steps.fetch_order.output.status }}`).
+- Nenhum dado se perde no caminho, ao contrário de um pipeline em que cada nó só vê a saída do anterior.
+- O `RunContext` vai como **argumento explícito**. O `context.Context` carrega só metadados da chamada, nunca dados de negócio.
+- **Snapshot contra valor atual:** o `trigger` é o snapshot do momento do disparo. Quando um passo precisa do valor atual de uma entidade (o responsável pode ter mudado durante uma espera de 2 dias), ele relê explicitamente. Cada passo declara se usa `trigger.*` ou o valor atual.
+- **Limite de tamanho por saída** (por exemplo, 256 KB). Acima disso, o dado vai para outro lugar e o contexto guarda só a referência (*claim check*).
+- **Tudo serializável em JSON.** O contexto é reidratado a cada passo, inclusive depois de um crash.
+
+## Armazenamento
+
+```sql
+engine.runs            (id, workflow_version_id, status, trigger_event jsonb, created_at, ...)
+engine.step_executions (run_id, node_id, attempt, status, output jsonb, error jsonb, started_at, finished_at)
+engine.jobs            (id, run_id, node_id, status, run_at, attempt, lease_token, locked_until, ...)
+engine.join_state      (run_id, node_id, arrived, expected)
+```
+
+**Um registro por passo, só com inserções**, em vez de um JSONB único por execução:
+- Ramos paralelos gravam em linhas diferentes, sem sobrescrever um ao outro.
+- Não há reescrita de um blob que cresce a cada passo.
+- O histórico completo sai de graça para a timeline.
+
+O `RunContext` é **montado na leitura**: o `trigger_event` mais as saídas dos passos concluídos. A lista de dependências de cada nó, gerada na compilação, permite carregar **só as saídas que o nó lê**.
+
+## Workers
+
+- Um binário `gowtf worker` sobe um **pool de goroutines**. Escalar = rodar mais instâncias.
+- Processo filho só faria sentido para isolar código não confiável, fora do escopo.
+- **O job carrega só referências:**
+
+```go
+type Job struct {
+	ID      string
+	RunID   string
+	NodeID  string
+	RunAt   time.Time
+	Attempt int
+}
+```
+
+### Ciclo de um passo
+
+```
+goroutine do job      │ tx1: claim → commit │ ── executa o nó (sem tx aberta) ── │ tx3: commit do resultado │
+goroutine heartbeat   │                     │  update ··· update ··· update │ (encerrada antes da tx3)
+```
+
+São três transações curtas e independentes. **O nó executa sem transação aberta**, porque:
+1. Uma `pgx.Tx` está presa a uma conexão e não pode ser usada por duas goroutines ao mesmo tempo.
+2. Transação longa prende uma conexão do pool e impede o vacuum de limpar linhas mortas.
+3. Um heartbeat dentro de uma transação não confirmada é invisível para os outros workers: o prazo continuaria vencendo para eles.
+
+### 1. Claim
+
+```sql
+WITH next AS (
+  SELECT id
+  FROM engine.jobs
+  WHERE (status = 'pending' AND run_at <= now())
+     OR (status = 'running' AND locked_until < now())   -- recupera leases expirados
+  ORDER BY run_at
+  LIMIT 10                                               -- pega em lote
+  FOR UPDATE SKIP LOCKED
+)
+UPDATE engine.jobs j
+SET status       = 'running',
+    locked_until = now() + interval '30 seconds',
+    lease_token  = j.lease_token + 1,                    -- o fencing token: só o claim incrementa
+    attempt      = j.attempt + 1
+FROM next
+WHERE j.id = next.id
+RETURNING j.id, j.run_id, j.node_id, j.lease_token, j.attempt;
+```
+
+Commit imediato. Detalhes do `SKIP LOCKED` em [06 · Concorrência no Postgres](06-postgres-concurrency.md).
+
+### 2. Processamento com heartbeat
+
+```go
+func (w *Worker) handle(parent context.Context, job ClaimedJob) error {
+	ctx, cancel := context.WithCancel(parent)
+
+	hbDone := make(chan struct{})
+	go func() {
+		defer close(hbDone)
+		w.heartbeat(ctx, cancel, job) // renova o prazo; se perder o lease, chama cancel()
+	}()
+
+	out, runErr := w.runNode(ctx, job) // executa o nó na goroutine atual
+
+	cancel() // encerra o heartbeat...
+	<-hbDone // ...e espera ele sair de fato
+
+	if runErr != nil {
+		return w.handleFailure(parent, job, runErr) // inclui lease perdido e parada forçada
+	}
+	return w.store.Commit(parent, job, out) // usa o parent: o ctx acabou de ser cancelado
+}
+```
+
+```go
+func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelFunc, job ClaimedJob) {
+	ticker := time.NewTicker(w.leaseDuration / 3)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			ok, err := w.store.ExtendLease(ctx, job.ID, job.LeaseToken, w.leaseDuration)
+			if err != nil || !ok {
+				cancel() // perdeu o lease: interrompe o nó
+				return
+			}
+		}
+	}
+}
+```
+
+```sql
+-- ExtendLease: só o prazo anda; o token é só conferido
+UPDATE engine.jobs SET locked_until = now() + $3
+WHERE id = $1 AND lease_token = $2 AND status = 'running';
+```
+
+- O heartbeat usa o `pgxpool.Pool`, que é seguro para várias goroutines.
+- O prazo é calculado com o **relógio do banco** (`now()`), nunca com o do worker. Relógios de máquinas divergem.
+- A maioria dos passos termina antes do primeiro heartbeat. O custo só aparece nos passos longos, e é pequeno.
+
+### 3. Commit com fencing token
+
+```go
+var ErrLeaseLost = errors.New("lease lost: another worker owns this job")
+
+func (s *Store) Commit(ctx context.Context, job ClaimedJob, out StepOutcome) error {
+	return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE engine.jobs SET status = 'done'
+			WHERE id = $1 AND lease_token = $2 AND status = 'running'`,
+			job.ID, job.LeaseToken)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrLeaseLost // rollback: nada abaixo é gravado
+		}
+		if err := insertStepExecution(ctx, tx, job, out); err != nil {
+			return err
+		}
+		return enqueueNext(ctx, tx, job.RunID, out.Next)
+	})
+}
+```
+
+Gravar o resultado e enfileirar o próximo passo é **atômico**, porque a fila está no mesmo Postgres.
+
+### Os três momentos do token
+
+| Operação | Quando | `lease_token` | `locked_until` |
+|---|---|---|---|
+| **Claim** | Uma vez, ao pegar o job | **Incrementa** | agora + 30s |
+| **Heartbeat** | A cada ~10s, durante o nó | Só confere | agora + 30s |
+| **Commit** | Uma vez, no final | Só confere | — (job vira `done`) |
+
+Analogia: o cartão do quarto de hotel. O check-in dá o cartão 8; pedir mais tempo na recepção muda o horário de saída, não o cartão; se você não pedir e o horário passar, o próximo hóspede recebe o cartão 9 e o seu não abre mais a porta.
+
+## Fencing tokens
+
+**O problema:** um worker com lease pode ser pausado (throttling de CPU do container, VM suspensa, swap, partição de rede, ou simplesmente um passo que dura mais que o lease). Ele não percebe que foi pausado. O lease expira, outro worker pega o job, e quando o primeiro volta, faz o commit também.
+
+**Por que "conferir antes de gravar" não resolve:** é *check-then-act*. A pausa pode acontecer entre a conferência e a gravação. **Quem confere tem que ser o recurso que recebe a escrita.**
+
+**A solução:** um número que só cresce, concedido a cada claim. O recurso (o Postgres, no `WHERE lease_token = $2`) rejeita escritas com token antigo.
+
+**O limite:** o fencing protege o **estado interno**, não o mundo externo. Se o worker pausado já tinha enviado o e-mail antes de pausar, o e-mail saiu. Para efeitos externos, a proteção é a **chave de idempotência**:
+
+| Técnica | Protege | Chave |
+|---|---|---|
+| Fencing token | Estado interno: passos, fila, contexto | `lease_token`, **diferente** a cada claim |
+| Chave de idempotência | Efeitos externos: e-mail, webhook | `run_id:node_id`, **igual** entre as tentativas |
+
+Referência: DDIA, capítulo "Os problemas dos sistemas distribuídos"; e o artigo do Kleppmann "How to do distributed locking" (2016), sobre o Redlock não ter fencing tokens.
+
+## Idempotência e efeitos colaterais
+
+**Entrega exatamente uma vez não existe entre sistemas.** O que existe é "pelo menos uma vez" com o destino descartando duplicados.
+
+O caso difícil: o provedor aceitou o e-mail e o processo morreu antes de registrar. No retry:
+- **Destino aceita chave de idempotência** (o Stripe aceita): manda a mesma chave, o destino descarta o repetido. Fica efetivamente uma vez.
+- **Destino não aceita** (a API de envio do SendGrid não aceita): registrar `attempting` antes de enviar. No retry, se houver um `attempting` sem resultado: consultar o provedor (por um campo customizado com a chave), aceitar o risco de duplicar, ou aceitar o risco de perder. A decisão é por tipo de nó, e fica documentada.
+
+Armadilhas descartadas:
+- Colocar o envio e o update na mesma transação do banco: efeitos externos não participam da transação.
+- Marcar como concluído antes de enviar: vira "no máximo uma vez", com perda.
+- Lock distribuído: não resolve o crash.
+
+## Espera (*...Like Clockwork*)
+
+Esperar é só não existir um job pronto. Nada fica em memória.
+
+```
+dia 0, 10:00  worker A pega o job (run=r1, node=wait_2d)
+              núcleo devolve: Schedule{node: notify, at: dia 2 às 10:00}
+              transação: grava step_executions(wait_2d, completed)
+                         run.status = WAITING
+                         INSERT INTO jobs (r1, notify, run_at = dia 2 às 10:00)
+              worker A esquece tudo
+
+              ... 2 dias sem nada em memória; deploys e crashes não importam ...
+
+dia 2, 10:00  o job fica disponível; o worker C (talvez em outra máquina) pega
+              carrega do banco o gatilho e as saídas que o notify lê
+              executa o notify e grava o resultado
+```
+
+O Wait só lê o contexto se a duração depender de um dado ("espera até `{{ trigger.data.due_date }}`"). Sem `setTimeout`, sem cron varrendo execuções, sem job falhando de propósito.
+
+## Retries (*Sick, Sick, Sick*)
+
+| Erro | Exemplos | Tratamento |
+|---|---|---|
+| Transitório | Timeout, 5xx, 429 | Backoff exponencial com jitter e limite de tentativas |
+| Permanente | 400, 401, 404, payload inválido | Falha o passo na hora; execução `FAILED` com o erro visível |
+| Esgotou as tentativas | — | Execução `FAILED`, job na *dead letter*, reexecução manual possível |
+
+Em Go: tipos de erro próprios e `errors.As` para classificar. Interrupção por desligamento **não conta** como tentativa.
+
+## Ramos paralelos e join
+
+**O problema é de concorrência, não de backtracking.** O grafo é um DAG (validado na publicação). Dois workers terminam os dois ramos no mesmo milissegundo: cada um lê "1 de 2" e ninguém segue, ou os dois leem "2 de 2" e o passo seguinte roda duas vezes.
+
+**A solução é um contador atômico no banco:**
+
+```sql
+UPDATE engine.join_state
+SET arrived = arrived + 1
+WHERE run_id = $1 AND node_id = $2
+RETURNING arrived, expected;
+-- só quem receber arrived = expected segue para o próximo nó
+```
+
+O `UPDATE` trava a linha e reavalia a expressão com o valor mais recente, então o `arrived + 1` **dentro do SQL** é seguro em READ COMMITTED. O mesmo cálculo feito no Go (ler, somar, gravar) perderia atualizações.
+
+**Dead path elimination:** se uma `Condition` desliga um ramo, o ramo descartado precisa avisar o join que foi pulado. Sem isso, o join espera para sempre. O passo pulado fica `skipped`, e o sistema de tipos trata suas saídas como opcionais depois do join.
+
+## Loops entre workflows
+
+Exemplo: o workflow A cria uma entidade quando um status muda; o workflow B muda o status quando uma entidade é criada.
+
+- Detectar ciclos no grafo não pega o caso, porque o loop passa pelos dados, entre dois grafos.
+- Filtrar eventos do próprio workflow também não pega: nenhum dos dois dispara a si mesmo.
+- **A solução:** todo evento gerado por uma ação carrega a causalidade (`gowtfroot`, `gowtfdepth`), e a cadeia é interrompida acima de uma profundidade máxima.
+- Um rate limit por workspace serve como rede de segurança adicional, não como solução.
+
+## Ordem dos eventos
+
+Dois updates seguidos na mesma entidade (`STARTED` e depois `DONE`) podem ser processados fora de ordem. Um gatilho "mudou de STARTED para DONE" funciona corretamente se **cada evento carregar `previous` e `current`**, capturados no momento da escrita (na outbox). Ler o estado atual no banco ao processar daria o resultado errado.
+
+## Desligamento gracioso (*In the Fade*)
+
+```
+SIGTERM
+  ├─ 1. para de pegar jobs novos (imediato)
+  ├─ 2. libera os jobs pegos em lote que nem começaram
+  ├─ 3. deixa os jobs em andamento terminarem, COM os heartbeats rodando (prazo de graça)
+  ├─ 4a. todos terminaram → commit normal → sai
+  └─ 4b. o prazo acabou → cancela os nós restantes → libera os leases → sai
+```
+
+**O sinal e o cancelamento do processamento são contextos diferentes:**
+
+| Contexto | Cancelado quando | Usado por |
+|---|---|---|
+| `sigCtx` | Chega o SIGTERM | O laço de claim |
+| `procCtx` | Acaba o prazo de graça | Os nós e os heartbeats |
+| contexto de limpeza | Só por timeout curto | Liberar o lease depois de uma parada forçada |
+
+```go
+func main() {
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	// ... monta pool, store e worker
+	if err := worker.Run(sigCtx); err != nil {
+		slog.Error("worker stopped with error", "err", err)
+		os.Exit(1)
+	}
+}
+
+func (w *Worker) Run(sigCtx context.Context) error {
+	// processamento: ignora o sinal, só é cancelado no fim do prazo de graça
+	procCtx, hardStop := context.WithCancel(context.WithoutCancel(sigCtx))
+	defer hardStop()
+
+	var wg sync.WaitGroup
+	for range w.concurrency {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w.loop(sigCtx, procCtx)
+		}()
+	}
+
+	<-sigCtx.Done()
+	slog.Info("shutdown: draining in-flight jobs", "grace", w.grace)
+
+	drained := make(chan struct{})
+	go func() { wg.Wait(); close(drained) }()
+
+	select {
+	case <-drained:
+		slog.Info("shutdown: all jobs finished")
+	case <-time.After(w.grace):
+		slog.Warn("shutdown: grace period expired, interrupting jobs")
+		hardStop()
+		<-drained
+	}
+	return nil
+}
+
+func (w *Worker) loop(sigCtx, procCtx context.Context) {
+	for sigCtx.Err() == nil {
+		jobs, err := w.store.Claim(sigCtx, w.batchSize)
+		if err != nil || len(jobs) == 0 {
+			w.waitForWork(sigCtx) // NOTIFY ou ticker, mas acorda com o sinal
+			continue
+		}
+		for i, job := range jobs {
+			if sigCtx.Err() != nil {
+				w.releaseAll(jobs[i:]) // devolve o que nem começou
+				return
+			}
+			w.handle(procCtx, job)
+		}
+	}
+}
+```
+
+Na parada forçada, o `handle` libera o lease com um contexto que não foi cancelado:
+
+```go
+if errors.Is(runErr, context.Canceled) && procCtx.Err() != nil {
+	cleanup, done := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer done()
+	return w.store.Release(cleanup, job)
+}
+```
+
+```sql
+-- Release: interrupção não conta como tentativa
+UPDATE engine.jobs
+SET status = 'pending', locked_until = NULL, attempt = attempt - 1
+WHERE id = $1 AND lease_token = $2 AND status = 'running';
+```
+
+Detalhes práticos:
+- **Kubernetes:** o `terminationGracePeriodSeconds` padrão é 30s. Configure o prazo de graça do worker abaixo disso (25s).
+- **Nós longos:** ou o timeout dos nós fica abaixo do prazo de graça, ou a interrupção é aceita e o retry com idempotência resolve.
+- **API:** `http.Server.Shutdown(ctx)` para de aceitar conexões e espera as requisições em andamento.
+
+**A conclusão mais importante:** se o processo levar `SIGKILL`, nada disso roda e mesmo assim nada se perde. Se o graceful shutdown for necessário para a correção, o design tem um problema.
+
+## Performance
+
+**O padrão de carga:** por passo, uma ou duas leituras (baratas, por índice; a versão compilada vem do cache) contra três ou quatro escritas. A engine é dominada por escritas. O lado da interface (histórico, dashboards) é dominado por leituras.
+
+**A métrica que importa é commits por passo**, não comandos. O custo dominante é o `fsync` do WAL no commit.
+
+**O que NÃO fazer:**
+- **Write-behind** (gravar no cache e depois no banco): perde passos num crash, duplica efeitos colaterais e quebra a atomicidade entre resultado e próximo job. É o antipadrão *dual write*.
+- **`synchronous_commit = off`** para o estado das execuções: mesmo problema, pelo outro lado.
+
+**O que fazer:**
+
+| Otimização | Ganho |
+|---|---|
+| **Executar em sequência os nós puros** (`condition`, `set`, `transform`) no mesmo worker e na mesma transação. Só efeitos colaterais e esperas viram fronteiras de job | O maior ganho: corta a maior parte das idas ao banco, sem perder garantias |
+| Cache em memória das versões compiladas e dos schemas (imutáveis, sem invalidação) | Tira do banco a leitura mais pesada |
+| Claim em lote (`LIMIT 10 ... SKIP LOCKED`) | Menos idas ao banco |
+| `LISTEN/NOTIFY` para acordar os workers | Menos latência e menos polling |
+| `pgxpool`, prepared statements (sqlc), índice parcial na fila | O básico bem feito |
+| Autovacuum ajustado na tabela de jobs | O inchaço da fila é o custo real de uma fila no Postgres |
+| (Depois) Particionar `step_executions` por data e arquivar | Controle de crescimento |
+| (Depois) Réplica de leitura para o `history` | Separa a carga de leitura da interface |
+
+**Meça antes de otimizar:** `go test -bench` e `pg_stat_statements`. O gargalo provável é o trabalho externo dos nós (uma chamada HTTP de centenas de milissegundos), não o Postgres.

@@ -1,0 +1,39 @@
+# Binários
+/bin/
+/dist/
+/gowtf
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Testes, cobertura e profiling
+*.test
+*.out
+*.prof
+coverage.*
+*.coverprofile
+
+# Go workspace (local de cada dev)
+go.work
+go.work.sum
+
+# Variáveis de ambiente e segredos
+.env
+.env.*
+!.env.example
+
+# Front-end (web/)
+node_modules/
+web/dist/
+
+# Editores e sistema
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Arquivos locais
+tmp/
+*.log

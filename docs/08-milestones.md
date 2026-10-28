@@ -1,0 +1,176 @@
+# Milestones
+
+> Pequeno e bem acabado vale mais que grande e pela metade. Cada milestone termina com testes, documentação e algo demonstrável.
+
+## Épicos
+
+| Épico | Escopo |
+|---|---|
+| **No One Knows** · Event schema registry | Tipos de evento, schemas versionados, ingestão CloudEvents |
+| **Go With the Flow** · Engine | Núcleo puro, execuções, contexto, commit |
+| **Little Sister** · Nodes | Registro de nós, condições, compilador e tipos |
+| **First It Giveth** · Queue & workers | Fila com `SKIP LOCKED`, leases, heartbeat, fencing |
+| **...Like Clockwork** · Wait & scheduling | Esperas e agendamento |
+| **Sick, Sick, Sick** · Retries & dead letter | Classificação de erros, backoff, quarentena |
+| **The Way You Used to Do** · Versioning | Versões imutáveis de workflow e de schema |
+| **Make It wit Chu** · SDK & ingest | SDK em Go e endpoint de ingestão |
+| **The Lost Art of Keeping a Secret** · Auth | API keys, HMAC em webhooks |
+| **In the Fade** · Graceful shutdown | Drenagem e liberação de leases |
+
+No board e nas issues, sempre o nome descritivo junto do nome da música.
+
+---
+
+## M0 · Fundação
+
+**Entregas**
+- Repositório com o layout de [02 · Arquitetura](02-architecture.md), `go.mod`, Makefile ou Taskfile.
+- CI: `go vet`, golangci-lint com **depguard** (regras de dependência entre módulos) e **forbidigo** (o núcleo não chama `time.Now`), `go test -race`.
+- `docker compose` com Postgres e Mailpit.
+- Documentação desta pasta revisada e os primeiros ADRs aceitos.
+
+**Pronto quando:** o CI roda verde num `hello world` por módulo e uma importação proibida entre módulos quebra o build.
+
+**Ler junto:** *Fundamentos*, características de arquitetura e funções de aptidão.
+
+---
+
+## M1 · Go With the Flow I: núcleo puro
+
+**Entregas**
+- Tipos do grafo (`Graph`, `Node`, `Edge`), `RunState`, `StepResult`, `Command`.
+- `Advance(graph, run, input, now) → (run, commands)`, com o "agora" como parâmetro.
+- Grafos lineares, condições com dois ramos, fim.
+- Testes de tabela cobrindo os caminhos.
+
+**Pronto quando:** dado um JSON de grafo e um payload fictício, um teste percorre a execução inteira só chamando `Advance`, sem banco.
+
+**Por que primeiro:** é onde se aprende Go num terreno controlado, sem infraestrutura.
+
+---
+
+## M2 · Little Sister I: registro de nós e compilação básica
+
+**Entregas**
+- Registro em tempo de compilação, `Spec` + `Executor`.
+- Nós `condition` (AST), `set`, `end`.
+- Compilador: validação do grafo (DAG, um gatilho, nós alcançáveis, ramos ligados) e parse das configs.
+
+**Pronto quando:** um grafo inválido falha na compilação com erros apontando o nó.
+
+**Ler junto:** *Fundamentos*, capítulo de microkernel.
+
+---
+
+## M3 · First It Giveth + In the Fade: persistência, fila e workers
+
+**Entregas**
+- Schema SQL (`runs`, `step_executions`, `jobs`, `join_state`) com goose e sqlc.
+- Claim com `SKIP LOCKED` em lote, lease, heartbeat e fencing token.
+- Commit atômico (resultado + próximo job).
+- Pool de workers com `errgroup` ou `WaitGroup`.
+- Execução em sequência dos nós puros na mesma transação.
+- Desligamento gracioso com os três contextos e liberação de leases.
+
+**Pronto quando:** o teste de fencing (dois workers, lease forçado a expirar) passa, e um SIGTERM drena sem perder jobs.
+
+**Ler junto:** DDIA, "Transações" e "Os problemas dos sistemas distribuídos".
+
+---
+
+## M4 · Sick, Sick, Sick: efeitos colaterais
+
+**Entregas**
+- Nós `http` e `send_mail` (contra o Mailpit).
+- Chaves de idempotência, registro de `attempting`.
+- Classificação de erros, backoff exponencial com jitter, limite de tentativas, dead letter.
+
+**Pronto quando:** um `kill -9` no meio de um `send_mail` não gera e-mail duplicado no Mailpit (ou, quando o risco é aceito, isso está documentado).
+
+---
+
+## M5 · ...Like Clockwork: tempo e paralelismo
+
+**Entregas**
+- Nó `wait` (duração e data a partir de expressão).
+- Ramos paralelos, `join` com contador atômico e *dead path elimination*.
+- `LISTEN/NOTIFY` para acordar workers.
+
+**Pronto quando:** o teste de join com muitas goroutines passa com `-race` em laço, e uma espera sobrevive a um reinício dos workers.
+
+---
+
+## M6 · No One Knows + The Way You Used to Do: eventos e versões
+
+**Entregas**
+- Registro de tipos de evento com JSON Schema, versionamento e classificação de mudanças.
+- Endpoint `POST /events` (CloudEvents estruturado e binário), validação, deduplicação, outbox.
+- Despachante: outbox → gatilhos publicados (por workspace, tipo e versão).
+- Versões imutáveis de workflow; execuções presas à versão.
+- Causalidade nos eventos gerados por ações (`gowtfroot`, `gowtfdepth`).
+
+**Pronto quando:** um evento publicado via HTTP dispara uma execução, e um evento repetido não dispara outra.
+
+**Ler junto:** DDIA, "Codificação e evolução" e "Processamento de streams"; *As Partes Difíceis*, contratos.
+
+---
+
+## M7 · Little Sister II: sistema de tipos
+
+**Entregas**
+- Conversão de JSON Schema para o modelo de tipos próprio.
+- Propagação pelo grafo com dominância (obrigatório contra opcional).
+- Checagem das expressões e condições na publicação.
+- Artefato compilado com ambiente por nó e lista de dependências.
+- Endpoint de autocomplete; carregamento seletivo no runtime.
+
+**Pronto quando:** uma referência a um passo de ramo condicional, usada depois do join sem tratamento, falha na publicação.
+
+---
+
+## M8 · Make It wit Chu + The Lost Art of Keeping a Secret: SDK e auth
+
+**Entregas**
+- SDK em Go (`Publish` com retry e `id` estável).
+- Workspaces, API keys por ambiente, HMAC em webhooks.
+
+**Pronto quando:** um programa de exemplo usando só o SDK publica eventos e dispara workflows.
+
+---
+
+## M9 · Editor e histórico (com tempo limitado)
+
+**Entregas**
+- Editor em React Flow com autocomplete vindo do artefato compilado.
+- Timeline de execuções: entrada, saída, erro, tentativas e duração por passo.
+- API REST com *sideloading* por `include` fechado.
+
+**Pronto quando:** é possível montar, publicar e acompanhar um workflow sem tocar na API diretamente.
+
+**Limite de tempo:** a engine e o histórico vendem o projeto. O editor não pode consumir o cronograma.
+
+---
+
+## M10 · Prova
+
+**Entregas**
+- Suíte de caos com verificador de invariantes ([07 · Confiabilidade e caos](07-reliability-and-chaos.md)).
+- Relatório de game day e, se um bug aparecer, um postmortem.
+- Benchmarks publicados (passos por segundo, overhead p99 entre passos, commits por passo).
+- Análise de trade-offs no formato do *As Partes Difíceis* para uma decisão difícil.
+- README final e demo gravada.
+
+**Ler junto:** *Chaos Engineering*.
+
+---
+
+## Depois do MVP
+
+- Nós de compensação (sagas orquestradas).
+- Expressões em CEL.
+- Inferência de schema a partir de exemplo.
+- SDK em TypeScript e codegen de tipos no cliente.
+- Webhooks de terceiros com dead letter completa.
+- Migração explícita de execuções entre versões.
+- Plug-ins de terceiros como processos separados (`hashicorp/go-plugin`).
+- Particionamento de `step_executions` e arquivamento.
