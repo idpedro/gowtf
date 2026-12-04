@@ -29,7 +29,7 @@ func Prepare(r registry, g kernel.Graph) (kernel.Graph, error) {
 	var errs []error
 	for i, n := range g.Nodes {
 		prepared.Nodes[i] = n
-		if n.Kind != kernel.KindCompute {
+		if n.Kind != kernel.KindCompute && n.Kind != kernel.KindEffect {
 			continue
 		}
 		spec, ok := r.Spec(n.Type)

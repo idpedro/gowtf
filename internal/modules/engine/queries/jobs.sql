@@ -24,3 +24,8 @@ RETURNING j.id, j.workspace_id, j.run_id, j.node_id, j.lease_token;
 UPDATE jobs
 SET status = 'done', locked_until = NULL
 WHERE id = $1 AND lease_token = $2 AND status = 'running';
+
+-- name: ExtendLease :execrows
+UPDATE jobs
+SET locked_until = now() + sqlc.arg(lease_ms)::bigint * interval '1 millisecond'
+WHERE id = sqlc.arg(id) AND lease_token = sqlc.arg(lease_token) AND status = 'running';

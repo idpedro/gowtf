@@ -151,6 +151,14 @@ func (repository) finish(ctx context.Context, db store.DBTX, j Job) error {
 	return nil
 }
 
+func (repository) extendLease(ctx context.Context, db store.DBTX, j Job, lease time.Duration) (bool, error) {
+	n, err := store.New(db).ExtendLease(ctx, store.ExtendLeaseParams{ID: j.ID, LeaseToken: j.LeaseToken, LeaseMs: lease.Milliseconds()})
+	if err != nil {
+		return false, fmt.Errorf("extend lease of job %s: %w", j.ID, err)
+	}
+	return n == 1, nil
+}
+
 func ref(s string) *string {
 	if s == "" {
 		return nil

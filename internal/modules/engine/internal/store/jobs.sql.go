@@ -83,6 +83,26 @@ func (q *Queries) EnqueueJob(ctx context.Context, arg EnqueueJobParams) error {
 	return err
 }
 
+const extendLease = `-- name: ExtendLease :execrows
+UPDATE jobs
+SET locked_until = now() + $1::bigint * interval '1 millisecond'
+WHERE id = $2 AND lease_token = $3 AND status = 'running'
+`
+
+type ExtendLeaseParams struct {
+	LeaseMs    int64
+	ID         string
+	LeaseToken int64
+}
+
+func (q *Queries) ExtendLease(ctx context.Context, arg ExtendLeaseParams) (int64, error) {
+	result, err := q.db.Exec(ctx, extendLease, arg.LeaseMs, arg.ID, arg.LeaseToken)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const finishJob = `-- name: FinishJob :execrows
 UPDATE jobs
 SET status = 'done', locked_until = NULL

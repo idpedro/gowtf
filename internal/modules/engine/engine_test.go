@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/idpedro/gowtf/internal/modules/engine/internal/kernel"
 	"github.com/idpedro/gowtf/internal/modules/engine/internal/run"
 	"github.com/idpedro/gowtf/internal/modules/nodes"
@@ -21,24 +23,34 @@ import (
 type harness struct {
 	engine    *Module
 	workflows *workflows.Facade
+	db        *pgxpool.Pool
+	logs      *logBuffer
 }
 
-func registry() *nodes.Registry {
+func registry(notify nodes.Executor) *nodes.Registry {
 	r := nodes.NewRegistry()
 	r.Register(trigger.Spec, nil)
 	r.Register(condition.Spec, condition.Predicate{})
 	r.Register(end.Spec, nil)
+	r.Register(notifySpec, notify)
 	return r
 }
 
 func setup(t *testing.T) harness {
 	t.Helper()
-	log := slog.New(slog.DiscardHandler)
-	reg := registry()
+	return setupWith(t, newEffect())
+}
+
+func setupWith(t *testing.T, notify nodes.Executor) harness {
+	t.Helper()
+	logs := &logBuffer{}
+	log := slog.New(slog.NewTextHandler(logs, nil))
+	reg := registry(notify)
+	db := databasetest.Schema(t, Migrations())
 	wf := workflows.New(workflows.Deps{DB: databasetest.Schema(t, workflows.Migrations()), Logger: log, Nodes: reg})
-	m := New(Deps{DB: databasetest.Schema(t, Migrations()), Logger: log, Nodes: reg, Versions: wf.Facade()})
+	m := New(Deps{DB: db, Logger: log, Nodes: reg, Versions: wf.Facade()})
 	m.workerOpts.PollInterval = 10 * time.Millisecond
-	return harness{engine: m, workflows: wf.Facade()}
+	return harness{engine: m, workflows: wf.Facade(), db: db, logs: logs}
 }
 
 func (h harness) runWorkers(t *testing.T) {

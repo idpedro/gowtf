@@ -50,6 +50,10 @@ func (s *Store) Claim(ctx context.Context, limit int, lease time.Duration) ([]Jo
 	return s.repo.claim(ctx, s.db, limit, lease)
 }
 
+func (s *Store) ExtendLease(ctx context.Context, job Job, lease time.Duration) (bool, error) {
+	return s.repo.extendLease(ctx, s.db, job, lease)
+}
+
 func (s *Store) Load(ctx context.Context, workspaceID, runID string) (Run, error) {
 	return s.repo.get(ctx, s.db, workspaceID, runID)
 }
