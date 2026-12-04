@@ -25,7 +25,7 @@ type recipient struct {
 
 type stubEffect struct{}
 
-func (stubEffect) Execute(context.Context, any, map[string]any) (map[string]any, error) {
+func (stubEffect) Execute(context.Context, nodes.Call) (map[string]any, error) {
 	return nil, nil
 }
 

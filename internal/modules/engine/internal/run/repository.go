@@ -135,7 +135,7 @@ func (repository) claim(ctx context.Context, db store.DBTX, limit int, lease tim
 	}
 	jobs := make([]Job, len(rows))
 	for i, r := range rows {
-		jobs[i] = Job{ID: r.ID, WorkspaceID: r.WorkspaceID, RunID: r.RunID, NodeID: deref(r.NodeID), LeaseToken: r.LeaseToken}
+		jobs[i] = Job{ID: r.ID, WorkspaceID: r.WorkspaceID, RunID: r.RunID, NodeID: deref(r.NodeID), LeaseToken: r.LeaseToken, Attempt: int(r.Attempt)}
 	}
 	return jobs, nil
 }
@@ -144,6 +144,28 @@ func (repository) finish(ctx context.Context, db store.DBTX, j Job) error {
 	n, err := store.New(db).FinishJob(ctx, store.FinishJobParams{ID: j.ID, LeaseToken: j.LeaseToken})
 	if err != nil {
 		return fmt.Errorf("finish job %s: %w", j.ID, err)
+	}
+	if n == 0 {
+		return ErrLeaseLost
+	}
+	return nil
+}
+
+func (repository) retry(ctx context.Context, db store.DBTX, j Job, delay time.Duration, lastError string) error {
+	n, err := store.New(db).RetryJob(ctx, store.RetryJobParams{ID: j.ID, LeaseToken: j.LeaseToken, DelayMs: delay.Milliseconds(), LastError: lastError})
+	if err != nil {
+		return fmt.Errorf("retry job %s: %w", j.ID, err)
+	}
+	if n == 0 {
+		return ErrLeaseLost
+	}
+	return nil
+}
+
+func (repository) bury(ctx context.Context, db store.DBTX, j Job, lastError string) error {
+	n, err := store.New(db).BuryJob(ctx, store.BuryJobParams{ID: j.ID, LeaseToken: j.LeaseToken, LastError: lastError})
+	if err != nil {
+		return fmt.Errorf("move job %s to the dead letter: %w", j.ID, err)
 	}
 	if n == 0 {
 		return ErrLeaseLost

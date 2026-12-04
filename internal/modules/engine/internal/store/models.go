@@ -17,6 +17,8 @@ type Job struct {
 	RunAt       time.Time
 	LeaseToken  int64
 	LockedUntil *time.Time
+	Attempt     int32
+	LastError   *string
 }
 
 type Run struct {

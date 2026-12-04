@@ -18,7 +18,7 @@ SET status       = 'running',
     lease_token  = j.lease_token + 1
 FROM next
 WHERE j.id = next.id
-RETURNING j.id, j.workspace_id, j.run_id, j.node_id, j.lease_token;
+RETURNING j.id, j.workspace_id, j.run_id, j.node_id, j.lease_token, j.attempt;
 
 -- name: FinishJob :execrows
 UPDATE jobs
@@ -34,3 +34,17 @@ WHERE id = sqlc.arg(id) AND lease_token = sqlc.arg(lease_token) AND status = 'ru
 UPDATE jobs
 SET status = 'pending', locked_until = NULL
 WHERE id = $1 AND lease_token = $2 AND status = 'running';
+
+-- name: RetryJob :execrows
+UPDATE jobs
+SET status       = 'pending',
+    locked_until = NULL,
+    run_at       = now() + sqlc.arg(delay_ms)::bigint * interval '1 millisecond',
+    attempt      = attempt + 1,
+    last_error   = sqlc.arg(last_error)::text
+WHERE id = sqlc.arg(id) AND lease_token = sqlc.arg(lease_token) AND status = 'running';
+
+-- name: BuryJob :execrows
+UPDATE jobs
+SET status = 'dead', locked_until = NULL, last_error = sqlc.arg(last_error)::text
+WHERE id = sqlc.arg(id) AND lease_token = sqlc.arg(lease_token) AND status = 'running';

@@ -28,11 +28,22 @@ type Predicate interface { // compute
 	Check(config any, run Run) (bool, error)
 }
 type Executor interface { // effect
-	Execute(ctx context.Context, config any, input map[string]any) (map[string]any, error)
+	Execute(ctx context.Context, call Call) (map[string]any, error)
 }
+
+type Call struct {
+	Config         any    // a config já decodificada pelo ParseConfig
+	IdempotencyKey string // run_id:node_id, igual em todas as tentativas
+	Attempt        int    // 1, 2, 3...
+}
+
+func Permanent(err error) error // marca o erro como definitivo; Permanent(nil) == nil
 ```
 
-- **Os erros aparecem na publicação, não na execução:** `ParseConfig` decodifica e valida a config de cada nó quando o workflow é publicado. O executor recebe a config já decodificada (`config any`) e faz só a asserção de tipo.
+- **Os erros aparecem na publicação, não na execução:** `ParseConfig` decodifica e valida a config de cada nó quando o workflow é publicado. O executor recebe a config já decodificada (`Call.Config`) e faz só a asserção de tipo.
+- **O effect é tentado de novo, a menos que diga o contrário.** Todo erro devolvido pelo `Execute` é tratado como passageiro: o job volta à fila com espera crescente, até 5 tentativas. Um erro que vai se repetir sempre (endereço inválido, 400, 404) volta embrulhado em `nodes.Permanent(err)` e falha o passo na primeira vez. A política está em [04 · Engine](04-engine.md#retries-sick-sick-sick).
+- **A chave de idempotência vai para o serviço externo.** Ela é a mesma em todas as tentativas, e o `Attempt` diz qual é esta. Destino que aceita chave (o `Idempotency-Key` do Stripe, por exemplo) descarta a repetição.
+- O `input` entra no `Call` com as expressões `{{ }}`.
 - **`Kind`** diz à engine se o nó é o gatilho, `compute` (só calcula sobre o que a execução já tem e roda na hora, sem virar job), `effect` (causa algo fora da engine e vira fronteira de job) ou `end`. `wait` e `join` trazem os kinds deles no M5.
 - **`Branches`** diz ao compilador quais arestas rotuladas o nó precisa ter. A condição declara `true` e `false`; os outros nós têm uma aresta sem rótulo (o `end`, nenhuma).
 - **`Run`** é a visão que um nó compute tem da execução: o gatilho e o status e a saída de cada passo. `nodes.ParsePath` valida um caminho (`trigger...`, `steps.<id>.status`, `steps.<id>.output...`) na publicação, e `Run.Lookup` o resolve na execução. Um segmento numérico indexa array.
@@ -84,7 +95,7 @@ Critério de sucesso do projeto: uma pessoa consegue fazer isso só lendo a docu
 
 1. Criar um pacote em `internal/modules/nodes/<tipo>`.
 2. Definir a struct de config e a `Spec` (`Type`, `Kind`, `Branches`, `ParseConfig`). O `ParseConfig` valida tudo que dá para validar sem a execução.
-3. Implementar o executor do `Kind`: `Predicate` ou `Executor`. Se tiver efeito colateral, usar a chave de idempotência recebida, e acrescentar o pacote como exceção na regra `compute-nodes` do `.golangci.yml`.
+3. Implementar o executor do `Kind`: `Predicate` ou `Executor`. Se tiver efeito colateral, mandar a `Call.IdempotencyKey` ao destino, devolver `nodes.Permanent(err)` para os erros que não adianta repetir, e acrescentar o pacote como exceção na regra `compute-nodes` do `.golangci.yml`.
 4. Registrar no `main`.
 5. Testes: tabela para o parse da config, testes do executor (com o efeito externo simulado, se houver).
 

@@ -17,9 +17,12 @@ type Job struct {
 	RunID       string
 	NodeID      string
 	LeaseToken  int64
+	Attempt     int
 }
 
 func (j Job) Starts() bool { return j.NodeID == "" }
+
+func (j Job) IdempotencyKey() string { return kernel.IdempotencyKey(j.RunID, j.NodeID) }
 
 type Run struct {
 	WorkspaceID string

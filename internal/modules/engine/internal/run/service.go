@@ -62,9 +62,23 @@ func (s *Store) Load(ctx context.Context, workspaceID, runID string) (Run, error
 	return s.repo.get(ctx, s.db, workspaceID, runID)
 }
 
+func (s *Store) Retry(ctx context.Context, job Job, delay time.Duration, lastError string) error {
+	return s.repo.retry(ctx, s.db, job, delay, lastError)
+}
+
 func (s *Store) Commit(ctx context.Context, job Job, before, after kernel.RunState, cmds []kernel.Command) error {
+	finish := func(tx pgx.Tx) error { return s.repo.finish(ctx, tx, job) }
+	return s.commit(ctx, job, finish, before, after, cmds)
+}
+
+func (s *Store) Bury(ctx context.Context, job Job, lastError string, before, after kernel.RunState, cmds []kernel.Command) error {
+	bury := func(tx pgx.Tx) error { return s.repo.bury(ctx, tx, job, lastError) }
+	return s.commit(ctx, job, bury, before, after, cmds)
+}
+
+func (s *Store) commit(ctx context.Context, job Job, settle func(pgx.Tx) error, before, after kernel.RunState, cmds []kernel.Command) error {
 	return pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{}, func(tx pgx.Tx) error {
-		if err := s.repo.finish(ctx, tx, job); err != nil {
+		if err := settle(tx); err != nil {
 			return err
 		}
 		for _, id := range slices.Sorted(maps.Keys(after.Steps)) {

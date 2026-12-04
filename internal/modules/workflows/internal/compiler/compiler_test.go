@@ -16,7 +16,7 @@ import (
 
 type notifier struct{}
 
-func (notifier) Execute(context.Context, any, map[string]any) (map[string]any, error) {
+func (notifier) Execute(context.Context, nodes.Call) (map[string]any, error) {
 	return nil, nil
 }
 

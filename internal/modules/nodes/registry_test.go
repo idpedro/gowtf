@@ -14,7 +14,7 @@ func (predicate) Check(any, nodes.Run) (bool, error) { return true, nil }
 
 type executor struct{}
 
-func (executor) Execute(context.Context, any, map[string]any) (map[string]any, error) {
+func (executor) Execute(context.Context, nodes.Call) (map[string]any, error) {
 	return nil, nil
 }
 

@@ -282,3 +282,147 @@ func TestRunIsScopedToItsWorkspace(t *testing.T) {
 		t.Errorf("ws-b's own run: %+v, %v", got.State, err)
 	}
 }
+
+type jobRow struct {
+	status    string
+	token     int64
+	attempt   int
+	lastError *string
+	waitsMs   int64
+}
+
+func jobOf(t *testing.T, db *pgxpool.Pool, id string) jobRow {
+	t.Helper()
+	var j jobRow
+	err := db.QueryRow(context.Background(), `
+		SELECT status, lease_token, attempt, last_error, (extract(epoch FROM run_at - now()) * 1000)::bigint
+		FROM jobs WHERE id = $1`, id).Scan(&j.status, &j.token, &j.attempt, &j.lastError, &j.waitsMs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return j
+}
+
+func TestRetryReturnsTheJobToTheQueueWithTheNextAttemptAfterTheDelay(t *testing.T) {
+	s, db := setup(t)
+	start(t, s, "ws-a")
+	job := claimOne(t, s, lease)
+	if job.Attempt != 1 {
+		t.Fatalf("first claim attempt = %d, want 1", job.Attempt)
+	}
+
+	if err := s.Retry(t.Context(), job, time.Hour, "mailbox full"); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	j := jobOf(t, db, job.ID)
+	if j.status != "pending" || j.attempt != 2 || j.lastError == nil || *j.lastError != "mailbox full" {
+		t.Errorf("job after retry = %+v", j)
+	}
+	if j.waitsMs > time.Hour.Milliseconds() || j.waitsMs < (time.Hour-5*time.Second).Milliseconds() {
+		t.Errorf("job runs again in %dms, want one hour", j.waitsMs)
+	}
+	if jobs, _ := s.Claim(t.Context(), 1, lease); len(jobs) != 0 {
+		t.Errorf("claimed a job before its delay: %+v", jobs)
+	}
+
+	if _, err := db.Exec(t.Context(), "UPDATE jobs SET run_at = now()"); err != nil {
+		t.Fatal(err)
+	}
+	again := claimOne(t, s, lease)
+	if again.ID != job.ID || again.Attempt != 2 {
+		t.Errorf("claim after the delay = %+v, want job %s on attempt 2", again, job.ID)
+	}
+}
+
+func TestReleaseAndExpiredLeasesDoNotSpendAnAttempt(t *testing.T) {
+	s, db := setup(t)
+	start(t, s, "ws-a")
+	job := claimOne(t, s, lease)
+
+	if ok, err := s.Release(t.Context(), job); err != nil || !ok {
+		t.Fatalf("release: %v, %v", ok, err)
+	}
+	claimOne(t, s, lease)
+	expireLeases(t, db)
+	job = claimOne(t, s, lease)
+
+	if job.Attempt != 1 || job.LeaseToken != 3 {
+		t.Errorf("job after a release and an expired lease = %+v, want attempt 1 on its third claim", job)
+	}
+}
+
+func TestAStaleWorkerCannotRescheduleOrBuryAnotherWorkersJob(t *testing.T) {
+	s, db := setup(t)
+	id := start(t, s, "ws-a")
+	stale := claimOne(t, s, lease)
+	expireLeases(t, db)
+	current := claimOne(t, s, lease)
+
+	r, err := s.Load(t.Context(), "ws-a", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := r.State.Abort(time.Now(), "gave up")
+
+	if err := s.Retry(t.Context(), stale, time.Minute, "late"); !errors.Is(err, run.ErrLeaseLost) {
+		t.Errorf("stale retry: err = %v, want ErrLeaseLost", err)
+	}
+	if err := s.Bury(t.Context(), stale, "late", r.State, failed, nil); !errors.Is(err, run.ErrLeaseLost) {
+		t.Errorf("stale bury: err = %v, want ErrLeaseLost", err)
+	}
+	j := jobOf(t, db, stale.ID)
+	if j.status != "running" || j.token != current.LeaseToken || j.attempt != 1 || j.lastError != nil {
+		t.Errorf("job after the stale worker = %+v, want it as the current worker holds it", j)
+	}
+	if got, _ := s.Load(t.Context(), "ws-a", id); got.State.Status != kernel.RunPending {
+		t.Errorf("run after the stale bury = %s, want pending", got.State.Status)
+	}
+}
+
+func TestBuryMovesTheJobToTheDeadLetterAndCommitsTheFailedRunTogether(t *testing.T) {
+	s, db := setup(t)
+	id := start(t, s, "ws-a")
+	job := claimOne(t, s, lease)
+	r, err := s.Load(t.Context(), "ws-a", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := r.State.Abort(time.Now(), "gave up after 5 attempts: mailbox full")
+
+	if err := s.Bury(t.Context(), job, "mailbox full", r.State, failed, nil); err != nil {
+		t.Fatalf("bury: %v", err)
+	}
+	j := jobOf(t, db, job.ID)
+	if j.status != "dead" || j.lastError == nil || *j.lastError != "mailbox full" {
+		t.Errorf("job = %+v, want dead with the last error", j)
+	}
+	if got, _ := s.Load(t.Context(), "ws-a", id); got.State.Status != kernel.RunFailed {
+		t.Errorf("run = %+v, want failed", got.State)
+	}
+	if jobs, _ := s.Claim(t.Context(), 1, lease); len(jobs) != 0 {
+		t.Errorf("claimed a dead job: %+v", jobs)
+	}
+}
+
+func TestBuryLeavesTheJobAndTheRunUntouchedWhenTheFailedRunCannotBeCommitted(t *testing.T) {
+	s, db := setup(t)
+	id := start(t, s, "ws-a")
+	job := claimOne(t, s, lease)
+	r, err := s.Load(t.Context(), "ws-a", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := r.State.Abort(time.Now(), "gave up after 5 attempts: mailbox full")
+	failed.ID = "00000000-0000-0000-0000-000000000000"
+
+	if err := s.Bury(t.Context(), job, "mailbox full", r.State, failed, nil); !errors.Is(err, run.ErrNotFound) {
+		t.Fatalf("bury with a run that cannot be updated: err = %v, want ErrNotFound", err)
+	}
+	j := jobOf(t, db, job.ID)
+	if j.status != "running" || j.token != job.LeaseToken || j.lastError != nil {
+		t.Errorf("job = %+v, want it still running and without an error", j)
+	}
+	if got, _ := s.Load(t.Context(), "ws-a", id); got.State.Status != kernel.RunPending {
+		t.Errorf("run = %s, want pending", got.State.Status)
+	}
+}
