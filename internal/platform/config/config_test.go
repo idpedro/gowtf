@@ -1,0 +1,61 @@
+package config_test
+
+import (
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/idpedro/gowtf/internal/platform/config"
+)
+
+func TestLoadDefaults(t *testing.T) {
+	cfg, err := config.Load(map[string]string{"DATABASE_URL": "postgres://x"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := config.Config{
+		DatabaseURL:         "postgres://x",
+		HTTPAddr:            ":8080",
+		LogLevel:            slog.LevelInfo,
+		LogFormat:           config.LogFormatJSON,
+		DBMaxConnsPerModule: 4,
+		ShutdownTimeout:     25 * time.Second,
+		WorkerConcurrency:   4,
+	}
+	if cfg != want {
+		t.Errorf("got %+v, want %+v", cfg, want)
+	}
+}
+
+func TestLoadReportsEveryMalformedVariable(t *testing.T) {
+	_, err := config.Load(map[string]string{
+		"LOG_LEVEL":          "loud",
+		"LOG_FORMAT":         "xml",
+		"WORKER_CONCURRENCY": "many",
+		"SHUTDOWN_TIMEOUT":   "soon",
+	})
+	assertMentions(t, err, "DATABASE_URL", "LOG_LEVEL", "LOG_FORMAT", "WORKER_CONCURRENCY", "SHUTDOWN_TIMEOUT")
+}
+
+func TestLoadReportsEveryOutOfRangeValue(t *testing.T) {
+	_, err := config.Load(map[string]string{
+		"DATABASE_URL":            "postgres://x",
+		"DB_MAX_CONNS_PER_MODULE": "0",
+		"WORKER_CONCURRENCY":      "-1",
+		"SHUTDOWN_TIMEOUT":        "-1s",
+	})
+	assertMentions(t, err, "DB_MAX_CONNS_PER_MODULE", "WORKER_CONCURRENCY", "SHUTDOWN_TIMEOUT")
+}
+
+func assertMentions(t *testing.T, err error, keys ...string) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	for _, key := range keys {
+		if !strings.Contains(err.Error(), key) {
+			t.Errorf("error does not mention %s: %v", key, err)
+		}
+	}
+}
