@@ -29,15 +29,26 @@ func TestLoadDefaults(t *testing.T) {
 	}
 }
 
+func TestLoadAllowsPrivateNetworksOnlyWhenAskedTo(t *testing.T) {
+	cfg, err := config.Load(map[string]string{"DATABASE_URL": "postgres://x", "HTTP_ALLOW_PRIVATE_NETWORKS": "true"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !cfg.HTTPAllowPrivateNetworks {
+		t.Error("HTTP_ALLOW_PRIVATE_NETWORKS=true was not read")
+	}
+}
+
 func TestLoadReportsEveryMalformedVariable(t *testing.T) {
 	_, err := config.Load(map[string]string{
-		"LOG_LEVEL":          "loud",
-		"LOG_FORMAT":         "xml",
-		"WORKER_CONCURRENCY": "many",
-		"WORKER_BATCH_SIZE":  "lots",
-		"SHUTDOWN_TIMEOUT":   "soon",
+		"LOG_LEVEL":                   "loud",
+		"LOG_FORMAT":                  "xml",
+		"WORKER_CONCURRENCY":          "many",
+		"WORKER_BATCH_SIZE":           "lots",
+		"SHUTDOWN_TIMEOUT":            "soon",
+		"HTTP_ALLOW_PRIVATE_NETWORKS": "maybe",
 	})
-	assertMentions(t, err, "DATABASE_URL", "LOG_LEVEL", "LOG_FORMAT", "WORKER_CONCURRENCY", "WORKER_BATCH_SIZE", "SHUTDOWN_TIMEOUT")
+	assertMentions(t, err, "DATABASE_URL", "LOG_LEVEL", "LOG_FORMAT", "WORKER_CONCURRENCY", "WORKER_BATCH_SIZE", "SHUTDOWN_TIMEOUT", "HTTP_ALLOW_PRIVATE_NETWORKS")
 }
 
 func TestLoadReportsEveryOutOfRangeValue(t *testing.T) {

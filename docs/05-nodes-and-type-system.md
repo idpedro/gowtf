@@ -58,7 +58,7 @@ registry := nodes.NewRegistry()
 registry.RegisterTrigger(trigger.Spec)
 registry.RegisterCompute(condition.Spec, condition.Predicate{})
 registry.RegisterEnd(end.Spec)
-registry.RegisterEffect(http.Spec, http.NewExecutor(httpClient)) // M4
+registry.RegisterEffect(http.Spec, http.NewExecutor(http.Options{AllowPrivateNetworks: cfg.HTTPAllowPrivateNetworks}))
 ```
 
 - Registro explícito no `main` em vez de `init()` com efeitos colaterais: as dependências de cada executor (cliente HTTP, mailer) ficam visíveis e injetáveis em testes.
@@ -88,6 +88,29 @@ registry.RegisterEffect(http.Spec, http.NewExecutor(httpClient)) // M4
 **`set`:** fica fora do M2. Sem as expressões `{{ }}`, a config dele seria um formato provisório (campo a campo, "copie deste caminho" ou "use este valor") que nenhum passo aproveita ainda e que seria descartado depois. Ele entra junto com as expressões, já no formato definitivo, e traz a interface de nó compute que produz dados.
 
 **`end`:** sem config (`{}` ou ausente).
+
+### Tipos de nó do M4
+
+**`http`** (`nodes/http`): chama uma URL.
+
+```json
+{
+  "method": "POST",
+  "url": "https://erp.exemplo.com/pedidos",
+  "headers": { "Authorization": "Bearer ..." },
+  "body": { "pedido": 42 },
+  "timeout": "10s"
+}
+```
+
+- **Validada na publicação:** método entre `GET`, `HEAD`, `POST`, `PUT`, `PATCH` e `DELETE` (maiúsculas ou minúsculas); URL absoluta `http` ou `https`; nome de header válido, valor sem quebra de linha, e sem `Idempotency-Key` (quem põe é a engine); `timeout` como duração do Go, padrão `10s` e teto `30s`; campo desconhecido é recusado. O erro aponta o campo (`http.ConfigError{Field}`): `node "call": invalid config: http: timeout: 1m0s is above the 30s limit`.
+- **`body`** é qualquer JSON e vai como JSON, com `Content-Type: application/json`, a menos que os `headers` digam outro. Usar dados do evento na URL ou no corpo chega com as expressões `{{ }}`.
+- **Saída:** `{ "status": 201, "body": ... }`. O `body` é decodificado quando o `Content-Type` da resposta é JSON (`application/json` ou `+json`); senão, vira texto. Resposta vazia dá `null`. O texto troca bytes que não são UTF-8 e o NUL por `U+FFFD`, porque o `jsonb` do Postgres não guarda `\u0000`.
+- **Toda requisição leva `Idempotency-Key`** com a chave da execução (`run_id:node_id`), igual em todas as tentativas. Por isso repetir é seguro: a API pode descartar a repetição.
+- **Classificação dos erros:** 4xx é definitivo (`nodes.Permanent`), porque a mesma requisição recebe a mesma resposta; 408 e 429 são as exceções, que pedem para tentar depois. 5xx, timeout, conexão recusada e qualquer outra falha de rede são passageiros e seguem as [regras de retry](04-engine.md#retries-sick-sick-sick). Redirects são seguidos (até 10, o padrão do Go).
+- **A resposta é lida até 1 MiB** (`io.LimitReader`). Uma resposta maior falha o passo como definitiva, para que uma API não derrube o worker.
+- **Proteção contra SSRF, ligada por padrão.** Um workflow não pode usar a engine para alcançar a rede de quem a hospeda. A checagem fica no `Control` do `net.Dialer`, que roda com o IP final, depois do DNS e antes de conectar: vale para um domínio que aponta para `127.0.0.1`, para cada redirect e para DNS rebinding. Bloqueados: loopback, redes privadas (inclui a ULA do IPv6), link-local (inclui o `169.254.169.254` dos metadados da nuvem), endereço não especificado, `0.0.0.0/8`, `100.64.0.0/10` (CGNAT, onde ficam os metadados de algumas nuvens), multicast e todo IPv4 dentro de IPv6 (`::ffff:0:0/96`). A recusa é definitiva (`http.ErrBlockedAddress`). O transporte ignora `HTTP_PROXY`: com um proxy, o IP checado seria o do proxy, não o do destino.
+- **`HTTP_ALLOW_PRIVATE_NETWORKS=true` desliga a proteção**, só para dev (chamar um serviço em `localhost`). O processo avisa no log quando ela está desligada.
 
 ### Adicionar um tipo de nó
 

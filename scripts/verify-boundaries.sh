@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 
 LINT=(go tool -modfile=tools/go.mod golangci-lint run)
 probes=()
-probe_dirs=(internal/modules/zzprobe internal/modules/workflows/zzprobe)
+probe_dirs=(internal/modules/zzprobe internal/modules/workflows/zzprobe internal/modules/nodes/httpx)
 cleanup() { rm -f "${probes[@]}"; rm -rf "${probe_dirs[@]}"; }
 trap cleanup EXIT
 
@@ -111,6 +111,17 @@ import \"time\"
 
 func Now() time.Time { return time.Now() }"
 expect "compute nodes do not read the clock" $f "forbidigo" "${LINT[@]}" ./internal/modules/nodes/...
+
+mkdir -p internal/modules/nodes/httpx
+f=internal/modules/nodes/httpx/zz_probe.go
+probe $f "package httpx
+import _ \"net\""
+expect "only the http node does network I/O" $f "depguard" "${LINT[@]}" ./internal/modules/nodes/...
+
+f=internal/modules/nodes/http/zz_probe.go
+probe $f "package http
+import _ \"$M/modules/workflows\""
+expect "the http node is still a leaf module" $f "depguard" "${LINT[@]}" ./internal/modules/nodes/...
 
 f=pkg/sdk/zz_probe.go
 probe $f "package sdk

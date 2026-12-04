@@ -1,0 +1,305 @@
+package http
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+
+	"github.com/idpedro/gowtf/internal/modules/nodes"
+)
+
+func config(t *testing.T, raw string) Config {
+	t.Helper()
+	c, err := Parse(json.RawMessage(raw))
+	if err != nil {
+		t.Fatalf("parse %s: %v", raw, err)
+	}
+	return c
+}
+
+func get(t *testing.T, url string) Config {
+	t.Helper()
+	return config(t, `{"method":"GET","url":"`+url+`"}`)
+}
+
+func call(c Config) nodes.Call {
+	return nodes.Call{Config: c, IdempotencyKey: "run-1:call", Attempt: 1}
+}
+
+func respond(status int, contentType, body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		if contentType != "" {
+			w.Header().Set("Content-Type", contentType)
+		}
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}
+}
+
+func server(t *testing.T, h http.Handler) *httptest.Server {
+	t.Helper()
+	s := httptest.NewServer(h)
+	t.Cleanup(s.Close)
+	return s
+}
+
+func isPermanent(err error) bool {
+	var perm *nodes.PermanentError
+	return errors.As(err, &perm)
+}
+
+func TestASuccessfulCallReturnsTheStatusAndTheDecodedJSON(t *testing.T) {
+	var got struct {
+		method, path, contentType, tenant string
+		body                              map[string]any
+	}
+	s := server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got.method, got.path = r.Method, r.URL.Path
+		got.contentType, got.tenant = r.Header.Get("Content-Type"), r.Header.Get("X-Tenant")
+		if err := json.NewDecoder(r.Body).Decode(&got.body); err != nil {
+			t.Errorf("decode request body: %v", err)
+		}
+		respond(http.StatusCreated, "application/json; charset=utf-8", `{"id":"42","items":[1,2]}`)(w, r)
+	}))
+	c := config(t, `{"method":"POST","url":"`+s.URL+`/orders","headers":{"X-Tenant":"acme"},"body":{"order":7}}`)
+
+	out, err := newExecutor(nil).Execute(t.Context(), call(c))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	want := map[string]any{"status": 201, "body": map[string]any{"id": "42", "items": []any{1.0, 2.0}}}
+	if !reflect.DeepEqual(out, want) {
+		t.Errorf("output = %#v, want %#v", out, want)
+	}
+	if got.method != "POST" || got.path != "/orders" || got.contentType != "application/json" || got.tenant != "acme" {
+		t.Errorf("request = %+v", got)
+	}
+	if !reflect.DeepEqual(got.body, map[string]any{"order": 7.0}) {
+		t.Errorf("request body = %v, want the configured JSON", got.body)
+	}
+}
+
+func TestAConfiguredContentTypeWinsOverTheDefault(t *testing.T) {
+	var contentType string
+	s := server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		contentType = r.Header.Get("Content-Type")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	c := config(t, `{"method":"PUT","url":"`+s.URL+`","headers":{"Content-Type":"application/merge-patch+json"},"body":{}}`)
+
+	if _, err := newExecutor(nil).Execute(t.Context(), call(c)); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if contentType != "application/merge-patch+json" {
+		t.Errorf("content type = %q, want the configured one", contentType)
+	}
+}
+
+func TestTheResponseBodyIsDecodedOnlyWhenItIsJSON(t *testing.T) {
+	tests := []struct {
+		name        string
+		contentType string
+		body        string
+		want        any
+	}{
+		{name: "json", contentType: "application/json", body: `{"ok":true}`, want: map[string]any{"ok": true}},
+		{name: "json suffix", contentType: "application/problem+json", body: `{"title":"x"}`, want: map[string]any{"title": "x"}},
+		{name: "text", contentType: "text/plain", body: "accepted", want: "accepted"},
+		{name: "no content type", body: "accepted", want: "accepted"},
+		{name: "json that does not decode", contentType: "application/json", body: `{oops`, want: "{oops"},
+		{name: "empty", contentType: "application/json", body: "", want: nil},
+		{name: "text the database cannot store", contentType: "application/octet-stream", body: "a\x00b\xff", want: "a�b�"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := server(t, respond(http.StatusOK, tt.contentType, tt.body))
+
+			out, err := newExecutor(nil).Execute(t.Context(), call(get(t, s.URL)))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !reflect.DeepEqual(out["body"], tt.want) {
+				t.Errorf("body = %#v, want %#v", out["body"], tt.want)
+			}
+		})
+	}
+}
+
+func TestEveryAttemptSendsTheSameIdempotencyKey(t *testing.T) {
+	var (
+		mu   sync.Mutex
+		keys []string
+	)
+	s := server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		keys = append(keys, r.Header.Get("Idempotency-Key"))
+		mu.Unlock()
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	e, c := newExecutor(nil), get(t, s.URL)
+
+	for attempt := 1; attempt <= 3; attempt++ {
+		_, _ = e.Execute(t.Context(), nodes.Call{Config: c, IdempotencyKey: "run-1:call", Attempt: attempt})
+	}
+
+	if want := []string{"run-1:call", "run-1:call", "run-1:call"}; !reflect.DeepEqual(keys, want) {
+		t.Errorf("keys = %q, want %q", keys, want)
+	}
+}
+
+func TestAClientErrorIsPermanent(t *testing.T) {
+	for _, status := range []int{400, 401, 403, 404, 422} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			s := server(t, respond(status, "application/json", `{"error":"no"}`))
+
+			_, err := newExecutor(nil).Execute(t.Context(), call(get(t, s.URL)))
+			if !isPermanent(err) || !strings.Contains(err.Error(), http.StatusText(status)) {
+				t.Errorf("err = %v, want a permanent error with the status", err)
+			}
+		})
+	}
+}
+
+func TestInstabilityIsTransient(t *testing.T) {
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closed.Close()
+	slow := server(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
+
+	tests := []struct {
+		name string
+		cfg  func(t *testing.T) Config
+	}{
+		{name: "408", cfg: answering(http.StatusRequestTimeout)},
+		{name: "429", cfg: answering(http.StatusTooManyRequests)},
+		{name: "500", cfg: answering(http.StatusInternalServerError)},
+		{name: "503", cfg: answering(http.StatusServiceUnavailable)},
+		{name: "slower than the timeout", cfg: func(t *testing.T) Config {
+			return config(t, `{"method":"GET","url":"`+slow.URL+`","timeout":"50ms"}`)
+		}},
+		{name: "connection refused", cfg: func(t *testing.T) Config { return get(t, closed.URL) }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := newExecutor(nil).Execute(t.Context(), call(tt.cfg(t)))
+			if err == nil || isPermanent(err) {
+				t.Errorf("err = %v, want a transient error", err)
+			}
+		})
+	}
+}
+
+func answering(status int) func(t *testing.T) Config {
+	return func(t *testing.T) Config {
+		return get(t, server(t, respond(status, "", "")).URL)
+	}
+}
+
+func TestTheResponseIsReadUpToTheLimit(t *testing.T) {
+	tests := []struct {
+		name string
+		size int
+		ok   bool
+	}{
+		{name: "at the limit", size: maxResponseBytes, ok: true},
+		{name: "above the limit", size: maxResponseBytes + 1, ok: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := server(t, respond(http.StatusOK, "text/plain", strings.Repeat("a", tt.size)))
+
+			_, err := newExecutor(nil).Execute(t.Context(), call(get(t, s.URL)))
+			if tt.ok && err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+			if !tt.ok && !isPermanent(err) {
+				t.Errorf("err = %v, want a permanent error", err)
+			}
+		})
+	}
+}
+
+func TestThePrivateNetworkIsRefusedBeforeTheCallLeaves(t *testing.T) {
+	var hits atomic.Int32
+	s := server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	port := s.Listener.Addr().(*net.TCPAddr).Port
+
+	for _, url := range []string{
+		s.URL,
+		fmt.Sprintf("http://localhost:%d/", port),
+		"http://10.0.0.5/",
+		"http://169.254.169.254/latest/meta-data/",
+		fmt.Sprintf("http://[::1]:%d/", port),
+		fmt.Sprintf("http://[::ffff:127.0.0.1]:%d/", port),
+	} {
+		t.Run(url, func(t *testing.T) {
+			_, err := NewExecutor(Options{}).Execute(t.Context(), call(get(t, url)))
+			if !isPermanent(err) || !errors.Is(err, ErrBlockedAddress) {
+				t.Errorf("err = %v, want a permanent ErrBlockedAddress", err)
+			}
+		})
+	}
+	if n := hits.Load(); n != 0 {
+		t.Errorf("the server received %d requests, want none", n)
+	}
+}
+
+func TestARedirectCannotLeadIntoThePrivateNetwork(t *testing.T) {
+	var internalHits atomic.Int32
+	internal := server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		internalHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	var originHits atomic.Int32
+	origin := server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		originHits.Add(1)
+		http.Redirect(w, r, internal.URL+"/admin", http.StatusFound)
+	}))
+	originOnly := func(network, address string, c syscall.RawConn) error {
+		if address == origin.Listener.Addr().String() {
+			return nil
+		}
+		return refusePrivate(network, address, c)
+	}
+
+	_, err := newExecutor(originOnly).Execute(t.Context(), call(get(t, origin.URL)))
+
+	if !isPermanent(err) || !errors.Is(err, ErrBlockedAddress) {
+		t.Errorf("err = %v, want a permanent ErrBlockedAddress", err)
+	}
+	if originHits.Load() != 1 || internalHits.Load() != 0 {
+		t.Errorf("origin hits = %d, internal hits = %d; want the origin called and the redirect refused", originHits.Load(), internalHits.Load())
+	}
+}
+
+func TestLocalServicesAreReachableWhenPrivateNetworksAreAllowed(t *testing.T) {
+	s := server(t, respond(http.StatusOK, "text/plain", "pong"))
+
+	out, err := NewExecutor(Options{AllowPrivateNetworks: true}).Execute(t.Context(), call(get(t, s.URL)))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if out["status"] != 200 || out["body"] != "pong" {
+		t.Errorf("output = %v", out)
+	}
+}
+
+func TestExecuteRejectsAnUnparsedConfig(t *testing.T) {
+	_, err := newExecutor(nil).Execute(t.Context(), nodes.Call{Config: json.RawMessage(`{}`)})
+	if !isPermanent(err) {
+		t.Errorf("err = %v, want a permanent error", err)
+	}
+}

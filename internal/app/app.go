@@ -51,7 +51,10 @@ func wire(ctx context.Context, cfg config.Config, log *slog.Logger) (_ *modules,
 		return p, nil
 	}
 
-	registry := nodeRegistry()
+	registry := nodeRegistry(cfg)
+	if cfg.HTTPAllowPrivateNetworks {
+		log.WarnContext(ctx, "HTTP_ALLOW_PRIVATE_NETWORKS is on: http nodes can reach loopback, private and link-local addresses; use it only in development")
+	}
 
 	identityDB, err := pool(identity.Schema)
 	if err != nil {
