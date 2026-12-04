@@ -1,4 +1,4 @@
-package kernel_test
+package plugins_test
 
 import (
 	_ "embed"
@@ -9,18 +9,33 @@ import (
 	"time"
 
 	"github.com/idpedro/gowtf/internal/modules/engine/internal/kernel"
-	"github.com/idpedro/gowtf/internal/modules/engine/internal/kernel/condition"
+	"github.com/idpedro/gowtf/internal/modules/engine/internal/plugins"
+	"github.com/idpedro/gowtf/internal/modules/nodes"
+	"github.com/idpedro/gowtf/internal/modules/nodes/condition"
+	"github.com/idpedro/gowtf/internal/modules/nodes/end"
 )
 
 //go:embed testdata/order_fulfillment.json
 var orderFulfillment []byte
 
+func registry() *nodes.Registry {
+	r := nodes.NewRegistry()
+	r.Register(condition.Spec, condition.Predicate{})
+	r.Register(end.Spec, nil)
+	return r
+}
+
 func TestAdvanceDrivesARunToTheEnd(t *testing.T) {
-	var g kernel.Graph
-	if err := json.Unmarshal(orderFulfillment, &g); err != nil {
+	var raw kernel.Graph
+	if err := json.Unmarshal(orderFulfillment, &raw); err != nil {
 		t.Fatalf("decode graph: %v", err)
 	}
-	k := kernel.New(map[string]kernel.Predicate{condition.Type: condition.Node{}})
+	r := registry()
+	g, err := plugins.Prepare(r, raw)
+	if err != nil {
+		t.Fatalf("prepare graph: %v", err)
+	}
+	k := plugins.Kernel(r)
 
 	tests := []struct {
 		name        string
@@ -40,7 +55,15 @@ func TestAdvanceDrivesARunToTheEnd(t *testing.T) {
 				"notify_vip":  `{"message_id":"m-1"}`,
 			},
 			wantActions: []string{"fetch_order", "notify_vip"},
-			wantSteps:   []string{"fetch_order", "fulfilled", "is_high_value", "is_paid", "notify_vip"},
+			wantSteps:   []string{"fetch_order", "fulfilled", "is_paid", "is_vip", "notify_vip"},
+			wantStatus:  kernel.RunCompleted,
+		},
+		{
+			name:        "tagged low value order from a listed country is vip too",
+			trigger:     `{"data":{"order_id":"o-5","amount":40,"tags":["new","vip"],"country":"PT"}}`,
+			outputs:     map[string]string{"fetch_order": `{"status":"paid"}`},
+			wantActions: []string{"fetch_order", "notify_vip"},
+			wantSteps:   []string{"fetch_order", "fulfilled", "is_paid", "is_vip", "notify_vip"},
 			wantStatus:  kernel.RunCompleted,
 		},
 		{
@@ -48,7 +71,7 @@ func TestAdvanceDrivesARunToTheEnd(t *testing.T) {
 			trigger:     `{"data":{"order_id":"o-2","amount":40}}`,
 			outputs:     map[string]string{"fetch_order": `{"status":"paid"}`},
 			wantActions: []string{"fetch_order"},
-			wantSteps:   []string{"fetch_order", "fulfilled", "is_high_value", "is_paid"},
+			wantSteps:   []string{"fetch_order", "fulfilled", "is_paid", "is_vip"},
 			wantStatus:  kernel.RunCompleted,
 		},
 		{

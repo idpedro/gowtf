@@ -53,7 +53,7 @@ O livro cobre muito bem isolamento e SSI. O `SKIP LOCKED` em si não aparece pel
 - **Fronteiras dos módulos:** os capítulos de decomposição baseada em componentes servem para desenhar módulos dentro do monólito.
 - **Separar a engine em serviço?** Escala diferente favorece separar; transação compartilhada (fila + estado) favorece juntar. Conclusão: mesmo binário, papéis diferentes.
 
-**Artefato:** uma análise de trade-offs no formato do livro (por exemplo, "fila no Postgres contra Redis/NATS" ou "nós puros em sequência contra um job por nó").
+**Artefato:** uma análise de trade-offs no formato do livro (por exemplo, "fila no Postgres contra Redis/NATS" ou "nós compute em sequência contra um job por nó").
 
 ---
 

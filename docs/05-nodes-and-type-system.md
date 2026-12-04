@@ -13,26 +13,30 @@ type Node struct {
 }
 ```
 
-Cada tipo de nó tem **duas faces**:
+Cada tipo de nó tem **duas faces**: a `Spec`, que o compilador (módulo `workflows`) usa, e o executor, que a engine usa.
 
 ```go
-// Spec: usada pelo compilador (módulo workflows)
 type Spec struct {
 	Type        string
-	Kind        Kind // Pure | Effect | Wait | Control
+	Kind        Kind     // trigger | compute | effect | end
+	Branches    []string // ramos que o nó escolhe; vazio = uma aresta de saída
 	ParseConfig func(raw json.RawMessage) (any, error)
-	InputType   func(config any) Type
-	OutputType  func(config any) Type
 }
 
-// Executor: usado pela engine
-type Executor interface {
+// Executores, conforme o Kind
+type Predicate interface { // compute
+	Check(config any, run Run) (bool, error)
+}
+type Executor interface { // effect
 	Execute(ctx context.Context, config any, input map[string]any) (map[string]any, error)
 }
 ```
 
-- **Os erros aparecem na publicação, não na execução:** `ParseConfig` decodifica e valida a config de cada nó quando o workflow é publicado.
-- **`Kind`** diz à engine se o nó é puro (pode ser executado em sequência na mesma transação), tem efeito colateral (vira fronteira de job), espera ou controla o fluxo.
+- **Os erros aparecem na publicação, não na execução:** `ParseConfig` decodifica e valida a config de cada nó quando o workflow é publicado. O executor recebe a config já decodificada (`config any`) e faz só a asserção de tipo.
+- **`Kind`** diz à engine se o nó é o gatilho, `compute` (só calcula sobre o que a execução já tem e roda na hora, sem virar job), `effect` (causa algo fora da engine e vira fronteira de job) ou `end`. `wait` e `join` trazem os kinds deles no M5.
+- **`Branches`** diz ao compilador quais arestas rotuladas o nó precisa ter. A condição declara `true` e `false`; os outros nós têm uma aresta sem rótulo (o `end`, nenhuma).
+- **`Run`** é a visão que um nó compute tem da execução: o gatilho e o status e a saída de cada passo. `nodes.ParsePath` valida um caminho (`trigger...`, `steps.<id>.status`, `steps.<id>.output...`) na publicação, e `Run.Lookup` o resolve na execução. Um segmento numérico indexa array.
+- `InputType` e `OutputType` entram com o sistema de tipos, no M7.
 
 ### Registro em tempo de compilação
 
@@ -40,35 +44,48 @@ No modelo do `database/sql` e dos módulos do Caddy:
 
 ```go
 registry := nodes.NewRegistry()
-registry.Register(condition.Spec, condition.Executor{})
-registry.Register(http.Spec, http.NewExecutor(httpClient))
-registry.Register(sendmail.Spec, sendmail.NewExecutor(mailer))
+registry.Register(trigger.Spec, nil)
+registry.Register(condition.Spec, condition.Predicate{})
+registry.Register(end.Spec, nil)
+registry.Register(http.Spec, http.NewExecutor(httpClient)) // M4
 ```
 
-Registro explícito no `main` em vez de `init()` com efeitos colaterais: as dependências de cada executor (cliente HTTP, mailer) ficam visíveis e injetáveis em testes.
+- Registro explícito no `main` em vez de `init()` com efeitos colaterais: as dependências de cada executor (cliente HTTP, mailer) ficam visíveis e injetáveis em testes.
+- `Register` confere se o executor combina com a `Spec` (nó compute precisa declarar os ramos e trazer um `Predicate`, efeito precisa de `Executor`, gatilho e fim levam `nil`) e entra em pânico se não combinar ou se o tipo já existe. É erro de programação descoberto na subida, como o `sql.Register` duplicado.
+- O registro só é montado no `internal/app` quando o primeiro módulo o recebe (o worker, no M3). Até lá, os testes montam o próprio.
 
 ### Tipos de nó do MVP
 
 | Tipo | Kind | Saída |
 |---|---|---|
-| `trigger` | Control | O `data` do evento (tipado pelo schema registrado) |
-| `condition` | Pure | Nenhuma; escolhe o ramo `true` ou `false` |
-| `set` | Pure | O objeto montado pelas expressões, com tipo inferido |
+| `trigger` | Trigger | O `data` do evento (tipado pelo schema registrado) |
+| `condition` | Compute (ramos `true`/`false`) | Nenhuma; escolhe o ramo `true` ou `false` |
+| `set` | Compute | O objeto montado pelas expressões, com tipo inferido (chega com as expressões `{{ }}`) |
 | `wait` | Wait | Nenhuma |
 | `http` | Effect | `{ status: number, body: <schema declarado ou any> }` |
 | `send_mail` | Effect | `{ message_id: string }` |
 | `join` | Control | Nenhuma |
-| `end` | Control | Nenhuma |
+| `end` | End | Nenhuma |
+
+### Tipos de nó do M2
+
+**`trigger`:** `{"event": "com.acme.order.paid"}`. O nome do tipo de evento é obrigatório; o casamento com eventos e a versão do schema entram no M6. Fica fora do grafo do kernel: a execução começa no nó para onde a aresta do gatilho aponta.
+
+**`condition`:** uma AST, descrita em [Condições](#condições).
+
+**`set`:** fica fora do M2. Sem as expressões `{{ }}`, a config dele seria um formato provisório (campo a campo, "copie deste caminho" ou "use este valor") que nenhum passo aproveita ainda e que seria descartado depois. Ele entra junto com as expressões, já no formato definitivo, e traz a interface de nó compute que produz dados.
+
+**`end`:** sem config (`{}` ou ausente).
 
 ### Adicionar um tipo de nó
 
 Critério de sucesso do projeto: uma pessoa consegue fazer isso só lendo a documentação.
 
-1. Criar um pacote em `internal/nodes/<tipo>`.
-2. Definir a struct de config e a `Spec` (parse, tipo de entrada, tipo de saída, `Kind`).
-3. Implementar o `Executor`. Se tiver efeito colateral, usar a chave de idempotência recebida.
+1. Criar um pacote em `internal/modules/nodes/<tipo>`.
+2. Definir a struct de config e a `Spec` (`Type`, `Kind`, `Branches`, `ParseConfig`). O `ParseConfig` valida tudo que dá para validar sem a execução.
+3. Implementar o executor do `Kind`: `Predicate` ou `Executor`. Se tiver efeito colateral, usar a chave de idempotência recebida, e acrescentar o pacote como exceção na regra `compute-nodes` do `.golangci.yml`.
 4. Registrar no `main`.
-5. Testes: tabela para o parse da config, testes do executor com o efeito externo simulado.
+5. Testes: tabela para o parse da config, testes do executor (com o efeito externo simulado, se houver).
 
 ## Condições
 
@@ -77,13 +94,23 @@ O usuário configura algo como "se o total é maior que 100 e o status é difere
 ```json
 {
   "and": [
-    { "field": "trigger.data.order.total", "op": "gt", "value": 100 },
-    { "field": "steps.fetch_order.output.status", "op": "neq", "value": "CANCELED" }
+    { "path": "trigger.data.order.total", "op": "gt", "value": 100 },
+    { "or": [
+      { "path": "steps.fetch_order.output.status", "op": "neq", "value": "CANCELED" },
+      { "path": "trigger.data.tags", "op": "contains", "value": "vip" }
+    ]}
   ]
 }
 ```
 
-- Validada na publicação; avaliada por um interpretador pequeno com uma **lista fechada de operadores** (`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `contains`, `in`, `exists`).
+- Um nó da árvore é um grupo (`and` ou `or`, com uma lista não vazia, sozinho no objeto) ou uma comparação (`path`, `op` e `value`). Grupos se aninham.
+- **Lista fechada de operadores:** `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `contains`, `in`, `exists`.
+- **Validada na publicação:** o `ParseConfig` rejeita campo desconhecido, operador fora da lista, caminho com raiz inválida, `value` faltando (ou sobrando, no `exists`), ordem contra algo que não é número e `in` sem lista. O erro aponta o lugar na árvore: `and[1].or[0]: unknown operator "like"`.
+- **Avaliada por um interpretador pequeno**, com curto-circuito no `and` e no `or`:
+  - Caminho ausente dá `false`, exceto no `neq`, que dá `true`. `exists` é verdadeiro mesmo para `null`.
+  - `eq`, `neq` e `in` comparam valor e tipo: `250` não é `"250"`.
+  - `contains` procura um texto dentro de um texto ou um elemento dentro de uma lista.
+  - Comparar ordem com algo que não é número, ou `contains` sobre um número, falha a execução: não é "deu falso", é "não dá para responder".
 - Combina com uma interface de formulário no editor.
 
 Descartados:
@@ -92,6 +119,21 @@ Descartados:
 - **Regex sobre o JSON serializado:** não entende tipos, números, enums nem estrutura.
 
 **Evolução:** expressões livres com [CEL](https://github.com/google/cel-go) (a linguagem de expressões do Google usada no Kubernetes e no Envoy: segura, sem loops infinitos, com checagem de tipos e compilada na publicação). Alternativa mais simples: [`expr-lang/expr`](https://github.com/expr-lang/expr).
+
+## Compilação do grafo (M2)
+
+O compilador mora em `workflows/internal/compiler`. Recebe a definição (nós com `id`, `type` e `config` crua; arestas com `from`, `to` e `branch`) e o registro, e devolve a versão compilada: cada nó com o `Kind` vindo da `Spec` e a config decodificada, o gatilho separado e o `Start` (o nó para onde o gatilho aponta).
+
+Ele **junta todos os problemas** antes de responder, em vez de parar no primeiro, e cada um aponta o nó (`compiler.Problem{Node, Message}`):
+
+- **Nós:** `id` vazio ou repetido, tipo não registrado, config que o `ParseConfig` rejeita.
+- **Um gatilho:** nenhum, ou mais de um (cada gatilho é apontado). O gatilho não recebe aresta.
+- **Arestas:** origem ou destino inexistente.
+- **Ramos ligados:** um nó com `Branches` tem exatamente uma aresta para cada ramo declarado, sem rótulo desconhecido nem repetido. Os outros nós têm exatamente uma aresta sem rótulo; o `end` não tem nenhuma.
+- **Alcançáveis:** todo nó é alcançável a partir do gatilho.
+- **DAG:** um ciclo é apontado no nó em que fecha, com o caminho (`s -> s2 -> s`).
+
+Com o DAG e toda saída ligada, todo caminho termina num `end`; não precisa de uma checagem à parte. Os passos seguintes (tipos, dominância, expressões) chegam no M7.
 
 ## Propagação de schema pelo grafo
 

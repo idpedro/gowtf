@@ -20,6 +20,8 @@
 | **Lost update** | Duas transações leem o mesmo valor e uma escrita apaga a outra |
 | **Microkernel** | Estilo com núcleo mínimo e plug-ins (os tipos de nó) |
 | **Monólito modular** | Um binário dividido em módulos com fronteiras explícitas |
+| **Nó compute** | Nó que só calcula sobre o que a execução já tem (gatilho e saídas dos passos). Roda inline, dentro do passo, sem virar job: `condition` |
+| **Nó effect** | Nó que causa algo fora da engine (HTTP, e-mail). Vira job na fila, com retry e chave de idempotência |
 | **Núcleo puro** | Lógica de decisão sem acesso a banco, fila ou rede (*functional core, imperative shell*) |
 | **Outbox** | Tabela gravada na mesma transação da mudança, lida depois para publicar eventos |
 | **RunContext** | Estado de uma execução: gatilho, saídas por passo e metadados |

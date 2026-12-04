@@ -130,6 +130,32 @@ linters:
             - pkg: syscall
               desc: the kernel is pure (ADR 0003)
 
+        compute-nodes:
+          files:
+            - "**/internal/modules/nodes/**"
+          list-mode: lax
+          allow:
+            - github.com/idpedro/gowtf/internal/modules/nodes
+          deny:
+            - pkg: github.com/jackc
+              desc: compute nodes run inline in the kernel walk (ADR 0003); a node with side effects is an effect node, listed as an exception here
+            - pkg: database/sql
+              desc: compute nodes run inline in the kernel walk (ADR 0003)
+            - pkg: net
+              desc: compute nodes run inline in the kernel walk (ADR 0003); a node with side effects is an effect node, listed as an exception here
+            - pkg: os
+              desc: compute nodes run inline in the kernel walk (ADR 0003)
+            - pkg: math/rand
+              desc: compute nodes are deterministic (ADR 0003)
+            - pkg: crypto/rand
+              desc: compute nodes are deterministic (ADR 0003)
+            - pkg: github.com/idpedro/gowtf/internal/platform
+              desc: compute nodes run inline in the kernel walk (ADR 0003)
+            - pkg: log
+              desc: compute nodes run inline in the kernel walk (ADR 0003); return an error instead of logging it
+            - pkg: syscall
+              desc: compute nodes run inline in the kernel walk (ADR 0003)
+
         sdk-is-public:
           files: ["**/pkg/sdk/**"]
           deny:
@@ -140,11 +166,11 @@ linters:
       analyze-types: true
       forbid:
         - pattern: ^time\.(Now|Since|Until|Sleep|After|AfterFunc|Tick|NewTimer|NewTicker)$
-          msg: the kernel is pure (ADR 0003); receive "now" as a parameter
+          msg: the kernel and the compute nodes are pure (ADR 0003); receive "now" as a parameter
 
   exclusions:
     rules:
-      - path-except: internal/modules/engine/internal/kernel/
+      - path-except: internal/modules/(engine/internal/kernel|nodes)/
         linters: [forbidigo]
 
 formatters:

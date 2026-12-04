@@ -96,6 +96,19 @@ probe $f "package kernel
 import _ \"log/slog\""
 expect "kernel does not log" $f "depguard" "${LINT[@]}" ./internal/modules/engine/internal/kernel/...
 
+f=internal/modules/nodes/trigger/zz_probe.go
+probe $f "package trigger
+import _ \"net/http\""
+expect "compute nodes do no I/O" $f "depguard" "${LINT[@]}" ./internal/modules/nodes/...
+
+f=internal/modules/nodes/condition/zz_probe.go
+probe $f "package condition
+
+import \"time\"
+
+func Now() time.Time { return time.Now() }"
+expect "compute nodes do not read the clock" $f "forbidigo" "${LINT[@]}" ./internal/modules/nodes/...
+
 f=pkg/sdk/zz_probe.go
 probe $f "package sdk
 import _ \"$M/platform/config\""
