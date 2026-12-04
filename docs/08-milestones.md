@@ -47,7 +47,7 @@ No board e nas issues, sempre o nome descritivo junto do nome da música.
 
 **Pronto quando:** dado um JSON de grafo e um payload fictício, um teste percorre a execução inteira só chamando `Advance`, sem banco.
 
-**Status:** concluído em 2026-12-04. O kernel virou um microkernel: conhece só o `Kind` dos nós e recebe as condições como `Predicate` registrados ([04 · Engine](04-engine.md#o-kernel-como-microkernel-m1)).
+**Status:** concluído em 2026-12-04. O kernel virou um microkernel: conhece só o `Kind` dos nós e recebe as condições como `Predicate` registrados ([04 · Engine](04-engine.md#o-kernel-como-microkernel-m1-m2)).
 
 **Por que primeiro:** é onde se aprende Go num terreno controlado, sem infraestrutura.
 
@@ -68,6 +68,16 @@ No board e nas issues, sempre o nome descritivo junto do nome da música.
 
 **Pronto quando:** um grafo inválido falha na compilação com erros apontando o nó.
 
+**Status:** concluído em 2026-12-04.
+- `nodes` tem a `Spec`, os executores por `Kind` (`Predicate`, `Executor`) e o registro; os nós `trigger`, `condition` (AST com `and`/`or` e nove operadores) e `end` são subpacotes ([05 · Nós](05-nodes-and-type-system.md)).
+- O kind `pure` virou `compute` (ao lado de `effect`), no `nodes` e no kernel. O kernel ganhou o `Node.Parsed`; o `engine/internal/plugins` liga o registro ao kernel e decodifica a config uma vez por grafo ([04 · Engine](04-engine.md#o-kernel-como-microkernel-m1-m2)).
+- O compilador (`workflows/internal/compiler`) junta todos os problemas e aponta o nó de cada um ([05 · Compilação](05-nodes-and-type-system.md#compilação-do-grafo-m2)).
+- O lint de pureza cobre `internal/modules/nodes/**`, com sondas no `verify-boundaries.sh`.
+
+**Saiu do M2:** o nó `set`. Sem as expressões `{{ }}`, a config dele seria provisória e nenhum passo a aproveitaria; ele entra junto com as expressões.
+
+**Fica para o M3:** montar o registro no `internal/app` e passá-lo ao engine e ao `workflows`, quando o worker e a publicação existirem; e o tipo público da versão compilada (`workflows.CompiledVersion`), que o engine converte em `kernel.Graph`.
+
 **Ler junto:** *Fundamentos*, capítulo de microkernel.
 
 ---
@@ -79,7 +89,7 @@ No board e nas issues, sempre o nome descritivo junto do nome da música.
 - Claim com `SKIP LOCKED` em lote, lease, heartbeat e fencing token.
 - Commit atômico (resultado + próximo job).
 - Pool de workers com `errgroup` ou `WaitGroup`.
-- Execução em sequência dos nós puros na mesma transação.
+- Execução em sequência dos nós compute na mesma transação.
 - Desligamento gracioso com os três contextos e liberação de leases.
 
 **Pronto quando:** o teste de fencing (dois workers, lease forçado a expirar) passa, e um SIGTERM drena sem perder jobs.

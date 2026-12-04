@@ -25,7 +25,7 @@ func effect(id string) kernel.Node {
 }
 
 func check(id, typ string) kernel.Node {
-	return kernel.Node{ID: id, Type: typ, Kind: kernel.KindPure}
+	return kernel.Node{ID: id, Type: typ, Kind: kernel.KindCompute}
 }
 
 func end(id string) kernel.Node {
@@ -189,7 +189,7 @@ func TestAdvance(t *testing.T) {
 			wantFail: `node "c" has no "true" branch`,
 		},
 		{
-			name:     "pure node of an unregistered type fails",
+			name:     "compute node of an unregistered type fails",
 			graph:    kernel.Graph{Start: "c", Nodes: []kernel.Node{check("c", "set")}},
 			run:      pending(),
 			wantFail: `node "c": no predicate registered for type "set"`,
@@ -207,14 +207,14 @@ func TestAdvance(t *testing.T) {
 			wantFail: `node "ghost" not found`,
 		},
 		{
-			name: "pure nodes in a cycle fail instead of looping",
+			name: "compute nodes in a cycle fail instead of looping",
 			graph: kernel.Graph{
 				Start: "c1",
 				Nodes: []kernel.Node{check("c1", "yes"), check("c2", "yes")},
 				Edges: []kernel.Edge{branch("c1", "c2", kernel.BranchTrue), branch("c2", "c1", kernel.BranchTrue)},
 			},
 			run:      pending(),
-			wantFail: "pure nodes form a cycle",
+			wantFail: "compute nodes form a cycle",
 		},
 		{
 			name:     "unknown node kind fails",

@@ -83,7 +83,9 @@ identity: fora do grafo (ADR 0010)
 
 ## Nós (`nodes`)
 
-Cada tipo de nó é um subpacote público (`nodes/condition`, `nodes/http`) com `Spec` e `Executor`, registrado explicitamente no `internal/app`, nunca em `init()` (ADR 0007). `nodes` é folha: não importa nenhum módulo.
+Cada tipo de nó é um subpacote público (`nodes/condition`, `nodes/http`) com `Spec` e executor, registrado explicitamente no `internal/app`, nunca em `init()` (ADR 0007). `nodes` é folha: não importa nenhum módulo, nem o kernel; o engine adapta o registro ao kernel em `engine/internal/plugins`.
+
+Todo `internal/modules/nodes/**` segue as regras de pureza do kernel (depguard `compute-nodes` e forbidigo), porque os nós compute rodam dentro do `Advance`. Um nó effect entra como exceção explícita nessa regra, para que esquecer a exceção quebre o lint em vez de liberar I/O num nó compute.
 
 ## Checklist de um módulo novo
 

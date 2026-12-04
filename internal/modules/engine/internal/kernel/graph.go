@@ -5,9 +5,9 @@ import "encoding/json"
 type Kind string
 
 const (
-	KindPure   Kind = "pure"
-	KindEffect Kind = "effect"
-	KindEnd    Kind = "end"
+	KindCompute Kind = "compute"
+	KindEffect  Kind = "effect"
+	KindEnd     Kind = "end"
 )
 
 type Branch string
@@ -29,6 +29,7 @@ type Node struct {
 	Type   string          `json:"type"`
 	Kind   Kind            `json:"kind"`
 	Config json.RawMessage `json:"config,omitempty"`
+	Parsed any             `json:"-"`
 }
 
 type Edge struct {

@@ -22,7 +22,7 @@ func (k Kernel) walk(g Graph, run RunState, id string, now time.Time) (RunState,
 			}}
 		case KindEnd:
 			return run.record(StepResult{NodeID: n.ID, Status: StepCompleted, Started: now, Finished: now}).complete(now)
-		case KindPure:
+		case KindCompute:
 			var err error
 			if run, id, err = k.check(g, run, n, now); err != nil {
 				return run.fail(now, err.Error())
@@ -31,7 +31,7 @@ func (k Kernel) walk(g Graph, run RunState, id string, now time.Time) (RunState,
 			return run.failf(now, "node %q has unknown kind %q", n.ID, n.Kind)
 		}
 	}
-	return run.failf(now, "pure nodes form a cycle")
+	return run.failf(now, "compute nodes form a cycle")
 }
 
 func (k Kernel) check(g Graph, run RunState, n Node, now time.Time) (RunState, string, error) {

@@ -2,8 +2,14 @@
   "start": "fetch_order",
   "nodes": [
     {"id": "fetch_order", "type": "http", "kind": "effect", "config": {"method": "GET", "url": "https://shop.test/orders/{{ trigger.data.order_id }}"}},
-    {"id": "is_paid", "type": "condition", "kind": "pure", "config": {"path": "steps.fetch_order.output.status", "op": "eq", "value": "paid"}},
-    {"id": "is_high_value", "type": "condition", "kind": "pure", "config": {"path": "trigger.data.amount", "op": "gte", "value": 100}},
+    {"id": "is_paid", "type": "condition", "kind": "compute", "config": {"path": "steps.fetch_order.output.status", "op": "eq", "value": "paid"}},
+    {"id": "is_vip", "type": "condition", "kind": "compute", "config": {"or": [
+      {"path": "trigger.data.amount", "op": "gte", "value": 100},
+      {"and": [
+        {"path": "trigger.data.tags", "op": "contains", "value": "vip"},
+        {"path": "trigger.data.country", "op": "in", "value": ["BR", "PT"]}
+      ]}
+    ]}},
     {"id": "notify_vip", "type": "send_mail", "kind": "effect", "config": {"template": "vip_order"}},
     {"id": "cancel_order", "type": "http", "kind": "effect", "config": {"method": "POST", "url": "https://shop.test/orders/{{ trigger.data.order_id }}/cancel"}},
     {"id": "fulfilled", "type": "end", "kind": "end"},
@@ -11,10 +17,10 @@
   ],
   "edges": [
     {"from": "fetch_order", "to": "is_paid"},
-    {"from": "is_paid", "to": "is_high_value", "branch": "true"},
+    {"from": "is_paid", "to": "is_vip", "branch": "true"},
     {"from": "is_paid", "to": "cancel_order", "branch": "false"},
-    {"from": "is_high_value", "to": "notify_vip", "branch": "true"},
-    {"from": "is_high_value", "to": "fulfilled", "branch": "false"},
+    {"from": "is_vip", "to": "notify_vip", "branch": "true"},
+    {"from": "is_vip", "to": "fulfilled", "branch": "false"},
     {"from": "notify_vip", "to": "fulfilled"},
     {"from": "cancel_order", "to": "cancelled"}
   ]
