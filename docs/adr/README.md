@@ -6,7 +6,7 @@ Registro das decisões de arquitetura. Cada ADR é curto: contexto, decisão, al
 |---|---|---|
 | [0000](0000-template.md) | Template | — |
 | [0001](0001-modular-monolith.md) | Monólito modular com papéis de deploy | Aceito |
-| [0002](0002-postgres-queue.md) | Fila no Postgres com `SKIP LOCKED` | Proposto |
+| [0002](0002-postgres-queue.md) | Fila no Postgres com `SKIP LOCKED` | Aceito |
 | [0003](0003-pure-engine-core.md) | Núcleo da engine como função pura | Aceito |
 | [0004](0004-immutable-versions.md) | Versões imutáveis; execuções presas à versão | Proposto |
 | [0005](0005-run-context-not-pipeline.md) | Contexto compartilhado entre nós; CloudEvents nas bordas | Proposto |
