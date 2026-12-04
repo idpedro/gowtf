@@ -113,7 +113,7 @@ Convenções para quem vai mexer no código: [AGENTS.md](AGENTS.md).
 | [07 · Confiabilidade e caos](docs/07-reliability-and-chaos.md) | Garantias, invariantes, experimentos de caos e game days |
 | [08 · Milestones](docs/08-milestones.md) | Épicos, milestones, entregas e critérios de pronto |
 | [Glossário](docs/glossary.md) | Termos usados na documentação |
-| [Convenções](docs/conventions/) | Como o código é organizado e escrito: código, módulos, ambiente, admin |
+| [Convenções](docs/conventions/) | Como o código é organizado e como os cards são escritos: módulos, ambiente, admin, cards |
 | [ADRs](docs/adr/) | Registro das decisões de arquitetura |
 
 ## Épicos
