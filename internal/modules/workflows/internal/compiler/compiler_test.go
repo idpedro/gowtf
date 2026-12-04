@@ -28,10 +28,10 @@ var notify = nodes.Spec{
 
 func registry() *nodes.Registry {
 	r := nodes.NewRegistry()
-	r.Register(trigger.Spec, nil)
-	r.Register(condition.Spec, condition.Predicate{})
-	r.Register(notify, notifier{})
-	r.Register(end.Spec, nil)
+	r.RegisterTrigger(trigger.Spec)
+	r.RegisterCompute(condition.Spec, condition.Predicate{})
+	r.RegisterEffect(notify, notifier{})
+	r.RegisterEnd(end.Spec)
 	return r
 }
 

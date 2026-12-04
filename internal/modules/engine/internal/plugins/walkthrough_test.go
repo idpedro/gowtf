@@ -43,10 +43,10 @@ func effectSpec(typ string) nodes.Spec {
 
 func registry() *nodes.Registry {
 	r := nodes.NewRegistry()
-	r.Register(condition.Spec, condition.Predicate{})
-	r.Register(end.Spec, nil)
-	r.Register(effectSpec("http"), stubEffect{})
-	r.Register(effectSpec("send_mail"), stubEffect{})
+	r.RegisterCompute(condition.Spec, condition.Predicate{})
+	r.RegisterEnd(end.Spec)
+	r.RegisterEffect(effectSpec("http"), stubEffect{})
+	r.RegisterEffect(effectSpec("send_mail"), stubEffect{})
 	return r
 }
 

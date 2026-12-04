@@ -44,14 +44,15 @@ No modelo do `database/sql` e dos módulos do Caddy:
 
 ```go
 registry := nodes.NewRegistry()
-registry.Register(trigger.Spec, nil)
-registry.Register(condition.Spec, condition.Predicate{})
-registry.Register(end.Spec, nil)
-registry.Register(http.Spec, http.NewExecutor(httpClient)) // M4
+registry.RegisterTrigger(trigger.Spec)
+registry.RegisterCompute(condition.Spec, condition.Predicate{})
+registry.RegisterEnd(end.Spec)
+registry.RegisterEffect(http.Spec, http.NewExecutor(httpClient)) // M4
 ```
 
 - Registro explícito no `main` em vez de `init()` com efeitos colaterais: as dependências de cada executor (cliente HTTP, mailer) ficam visíveis e injetáveis em testes.
-- `Register` confere se o executor combina com a `Spec` (nó compute precisa declarar os ramos e trazer um `Predicate`, efeito precisa de `Executor`, gatilho e fim levam `nil`) e entra em pânico se não combinar ou se o tipo já existe. É erro de programação descoberto na subida, como o `sql.Register` duplicado.
+- Um método por kind: o tipo do argumento já garante o par (compute com `Predicate`, effect com `Executor`, gatilho e fim sem nada), e o compilador do Go rejeita a combinação errada.
+- Cada um cuida do que é seu. A `Spec` valida a própria consistência (`Spec.Validate`: tipo, `ParseConfig`, kind conhecido, ramos só em compute e obrigatórios nele). O registro confere o que só ele sabe: o tipo já registrado, o kind da `Spec` igual ao do método e o executor não nulo. Qualquer falha entra em pânico (`SpecError` ou `RegisterError`) antes de gravar: é erro de programação descoberto na subida, como o `sql.Register` duplicado.
 - O registro só é montado no `internal/app` quando o primeiro módulo o recebe (o worker, no M3). Até lá, os testes montam o próprio.
 
 ### Tipos de nó do MVP
