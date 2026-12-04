@@ -75,7 +75,12 @@ func wire(ctx context.Context, cfg config.Config, log *slog.Logger) (_ *modules,
 	if err != nil {
 		return nil, err
 	}
-	m.engine = engine.New(engine.Deps{DB: engineDB, Logger: logx.ForModule(log, engine.Schema)})
+	m.engine = engine.New(engine.Deps{
+		DB:       engineDB,
+		Logger:   logx.ForModule(log, engine.Schema),
+		Nodes:    registry,
+		Versions: m.workflows.Facade(),
+	})
 
 	historyDB, err := pool(history.Schema)
 	if err != nil {

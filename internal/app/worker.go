@@ -13,5 +13,5 @@ func runWorker(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		return err
 	}
 	defer m.close()
-	return m.engine.RunWorkers(ctx, cfg.WorkerConcurrency)
+	return m.engine.RunWorkers(ctx, cfg.WorkerConcurrency, cfg.WorkerBatchSize)
 }

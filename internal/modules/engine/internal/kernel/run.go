@@ -72,3 +72,11 @@ func (r RunState) fail(now time.Time, reason string) (RunState, []Command) {
 func (r RunState) failf(now time.Time, format string, args ...any) (RunState, []Command) {
 	return r.fail(now, fmt.Sprintf(format, args...))
 }
+
+func (r RunState) Abort(now time.Time, reason string) RunState {
+	if r.Terminal() {
+		return r
+	}
+	r, _ = r.fail(now, reason)
+	return r
+}

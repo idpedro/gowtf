@@ -4,7 +4,8 @@ cd "$(dirname "$0")/.."
 
 LINT=(go tool -modfile=tools/go.mod golangci-lint run)
 probes=()
-cleanup() { rm -f "${probes[@]}"; rm -rf internal/modules/zzprobe; }
+probe_dirs=(internal/modules/zzprobe internal/modules/workflows/zzprobe)
+cleanup() { rm -f "${probes[@]}"; rm -rf "${probe_dirs[@]}"; }
 trap cleanup EXIT
 
 failed=0
@@ -58,12 +59,12 @@ probe $f "package identity
 import _ \"$M/modules/events\""
 expect "identity depends on no other module" $f "depguard" "${LINT[@]}" ./internal/modules/identity/...
 
-f=internal/modules/workflows/zz_probe.go
-probe $f "package workflows
+mkdir -p internal/modules/workflows/zzprobe
+f=internal/modules/workflows/zzprobe/zz_probe.go
+probe $f "package zzprobe
 import _ \"$M/modules/engine\""
-expect "workflows does not know the engine" $f "depguard" "${LINT[@]}" ./internal/modules/workflows/...
+expect "workflows does not know the engine" $f "depguard" "${LINT[@]}" ./internal/modules/workflows/zzprobe/...
 
-# A package the app does not import, so the probe meets depguard instead of an import cycle.
 mkdir -p internal/modules/zzprobe
 f=internal/modules/zzprobe/zz_probe.go
 probe $f "package zzprobe

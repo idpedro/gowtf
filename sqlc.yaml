@@ -4,12 +4,26 @@ sql:
     schema: internal/modules/workflows/migrations
     queries: internal/modules/workflows/queries
     gen:
-      go:
+      go: &go
         package: store
         out: internal/modules/workflows/internal/store
         sql_package: pgx/v5
+        emit_pointers_for_null_types: true
         overrides:
           - db_type: uuid
             go_type: string
+          - db_type: uuid
+            nullable: true
+            go_type: {type: string, pointer: true}
           - db_type: timestamptz
             go_type: time.Time
+          - db_type: timestamptz
+            nullable: true
+            go_type: {import: time, type: Time, pointer: true}
+  - engine: postgresql
+    schema: internal/modules/engine/migrations
+    queries: internal/modules/engine/queries
+    gen:
+      go:
+        <<: *go
+        out: internal/modules/engine/internal/store

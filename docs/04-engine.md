@@ -127,7 +127,7 @@ type StepResult struct {
 
 ```sql
 engine.runs            (id, workspace_id, workflow_version_id, status, current_node, failure, trigger_event jsonb, created_at, started_at, finished_at)
-engine.step_executions (run_id, node_id, status, branch, output jsonb, error jsonb, started_at, finished_at)
+engine.step_executions (workspace_id, run_id, node_id, status, branch, output jsonb, error jsonb, started_at, finished_at)
 engine.jobs            (id, workspace_id, run_id, node_id, status, run_at, lease_token, locked_until)
 engine.join_state      (run_id, node_id, arrived, expected)   -- M5, com os ramos paralelos
 ```
@@ -157,6 +157,10 @@ type Job struct {
 ```
 
 - O primeiro job de uma execução é o de início: quem dispara a execução grava a run `pending` e esse job na mesma transação, e é o worker que chama o `Advance`. Toda a lógica roda nos workers; quem dispara só insere.
+- O job de início é o único sem `node_id`. O worker carrega a run e a versão, chama o `Advance` com um resultado vazio e grava o que ele devolveu.
+- **A versão vem do `workflows`** pela facade, filtrada pelo workspace do job, e vira `kernel.Graph` com o `plugins.Prepare`. Como a versão é imutável, o grafo preparado fica em cache no worker, sem invalidação.
+- **Versão que não roda falha a execução.** Se a versão não existe no workspace ou o `Prepare` recusa a config, o worker falha a run com o motivo (`RunState.Abort`) em vez de deixar o job voltar à fila para sempre. Erro de infraestrutura (banco fora) não falha a run: o job fica com o lease até vencer e outro claim tenta de novo.
+- **Um passo por nó:** `step_executions` tem chave `(run_id, node_id)`. O commit grava só os passos que o `Advance` acrescentou ao estado carregado.
 
 ### Ciclo de um passo
 
