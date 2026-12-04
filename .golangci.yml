@@ -105,6 +105,9 @@ linters:
 
         kernel-is-pure:
           files: ["**/internal/modules/engine/internal/kernel/**"]
+          list-mode: lax
+          allow:
+            - github.com/idpedro/gowtf/internal/modules/engine/internal/kernel
           deny:
             - pkg: github.com/jackc
               desc: the kernel is pure (ADR 0003); persistence belongs to the engine around it
