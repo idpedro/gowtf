@@ -23,6 +23,8 @@ No board e nas issues, sempre o nome descritivo junto do nome da música.
 
 ## M0 · Fundação
 
+**Status:** concluído em 2026-12-03.
+
 **Entregas**
 - Repositório com o layout de [02 · Arquitetura](02-architecture.md), `go.mod`, Makefile ou Taskfile.
 - CI: `go vet`, golangci-lint com **depguard** (regras de dependência entre módulos) e **forbidigo** (o núcleo não chama `time.Now`), `go test -race`.
@@ -132,7 +134,8 @@ No board e nas issues, sempre o nome descritivo junto do nome da música.
 
 **Entregas**
 - SDK em Go (`Publish` com retry e `id` estável).
-- Workspaces, API keys por ambiente, HMAC em webhooks.
+- `identity`: workspaces, membros, API keys por ambiente ([ADR 0010](adr/0010-identity-module.md)). As tabelas de `events`, `workflows` e `engine` já nascem com `workspace_id` desde o M3.
+- HMAC em webhooks.
 
 **Pronto quando:** um programa de exemplo usando só o SDK publica eventos e dispara workflows.
 

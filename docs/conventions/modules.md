@@ -1,0 +1,96 @@
+# Módulos
+
+Como um módulo de negócio é construído. O porquê de cada regra está em [02 · Arquitetura](../02-architecture.md) e nos ADRs 0001, 0003 e 0007. A estrutura é a mesma ideia de módulos do Volta, traduzida para Go.
+
+## Anatomia
+
+```
+internal/modules/engine/
+├── module.go              # Schema, Migrations(), Deps, New(), Health(), Routes()
+├── engine.go              # Facade e os tipos que cruzam a fronteira, quando outro módulo precisar
+├── migrations/            # goose; tudo roda dentro do schema "engine"
+├── queries/               # *.sql de entrada do sqlc
+└── internal/              # privado: o compilador barra import de outro módulo
+    ├── run/               # um agregado = um pacote
+    │   ├── run.go         # tipos do agregado
+    │   ├── repository.go  # única camada que fala SQL (usa store/)
+    │   ├── service.go     # regras e transações
+    │   ├── handler.go     # HTTP: decodifica, chama o service, codifica
+    │   └── service_test.go
+    ├── kernel/            # núcleo puro (só no engine)
+    └── store/             # gerado pelo sqlc; não editar
+```
+
+- **Um agregado, um pacote**, com o nome do conceito (`run`, `eventtype`, `draft`). Nada de pacotes por camada (`services/`, `repositories/`, `models/`, `utils/`).
+- **Profundidade:** `internal/<agregado>/<arquivo>.go`. Subpacote dentro de agregado só quando ele passar de ~15 arquivos, e aí vale reavaliar se não são dois agregados.
+- **Testes** ficam ao lado do código (`_test.go`), que é a convenção do Go. Teste de unidade usa `package x`; teste que exercita só a API pública usa `package x_test`.
+
+## A API pública do módulo
+
+O pacote raiz é tudo que outro módulo enxerga. Ele tem duas partes com donos diferentes:
+
+- `module.go` é para o `internal/app`: construir, montar rotas, migrar, checar saúde.
+- A `Facade` é para os outros módulos. Ela só nasce quando o primeiro consumidor precisa de algo; módulo sem consumidor não tem facade.
+
+- `Facade` só delega para services e devolve tipos declarados no pacote raiz. Ela não guarda pool nem faz SQL, e não devolve linha de tabela nem tipo do `store`.
+- Quem consome declara a **própria interface pequena** com só os métodos que usa, e a `Facade` do outro módulo a satisfaz:
+
+  ```go
+  // internal/modules/engine/internal/run/service.go
+  type versionLoader interface {
+      Load(ctx context.Context, id string) (workflows.CompiledVersion, error)
+  }
+  ```
+
+  Isso mantém o teste do consumidor sem dependência do outro módulo: um fake de três linhas basta.
+- `module.go` expõe `Schema`, `Migrations()`, `Deps`, `New(Deps) *Module`, `Health(ctx)`, `Routes(*http.ServeMux)` e, quando existir, `Facade()`. O `internal/app` é o único que chama `New`.
+
+## Dependências entre módulos
+
+```
+nodes  <-  workflows  ->  events
+  ^            ^            ^
+  +---------  engine  ------+
+                ^
+             history
+
+identity: fora do grafo (ADR 0010)
+```
+
+- Seta nova entre módulos exige ADR e uma regra nova no `depguard` (`.golangci.yml`).
+- Se um módulo precisa avisar um módulo "acima" dele, a mensagem vai por evento na outbox, nunca por import.
+- A ordem de `New` no `internal/app/app.go` segue o grafo: um módulo é construído depois das facades que ele recebe.
+
+## Persistência
+
+- **Um schema por módulo.** O pool do módulo já abre com `search_path` no próprio schema, então SQL sem prefixo cai no lugar certo.
+- **Nunca** faça query, join ou foreign key em tabela de outro schema. Referência a outro módulo é um ID simples. Dado de outro módulo chega pela facade dele ou no payload de um evento.
+- **Migrations:** `task db:new MODULE=engine NAME=create_runs`. A tabela de versão do goose fica no schema do módulo (`engine.goose_db_version`), então cada módulo versiona sozinho.
+- **Transações** pertencem ao service. Repositórios aceitam um executor (`pgx.Tx` ou o pool) para participar dela. Uma transação nunca cruza módulos: cada um tem o próprio pool.
+- **Pool:** `DB_MAX_CONNS_PER_MODULE` por módulo. A soma de todos os módulos e processos precisa caber no limite do Postgres.
+- **`search_path` é parâmetro de conexão**, então não funciona atrás de um PgBouncer em modo transação. Se um pooler entrar, o caminho é modo sessão ou SQL com o schema explícito.
+- **Migração concorrente é segura.** O `database.Migrate` segura um advisory lock por schema durante a criação do schema e o goose, então duas réplicas rodando `migrate` ao mesmo tempo se enfileiram. Por isso o pool de migração precisa de 2 conexões: uma segura o lock.
+
+## Workspace e quem está chamando
+
+- Ninguém importa o `identity`. Quem chama e de qual workspace vem de `auth.FromContext(ctx)`, preenchido pelo `auth.Require` nas rotas. O `Authenticator` devolve um erro que embrulha `auth.ErrUnauthenticated` para credencial ruim (vira 401); qualquer outro erro é falha de infraestrutura e vira 500.
+- Tabela que pertence a um workspace tem `workspace_id` (ID simples, sem foreign key), e o repositório recebe o `workspaceID` em **todo** método e filtra por ele. Não existe método de repositório que liste "tudo".
+- Teste de integração de repositório sempre grava dados de dois workspaces e confere que um não enxerga o outro.
+
+## O núcleo puro (`engine/internal/kernel`)
+
+`Advance(graph, run, input, now) -> (run, []Command)`. Sem banco, rede, sistema de arquivos, aleatoriedade ou relógio. O "agora" entra como parâmetro e os efeitos saem como comandos. O lint barra I/O, log, outros módulos e o `time.Now`: o kernel tem os próprios tipos, e o engine converte os dados dos módulos para eles; se você precisa de algo que ele barra, o lugar é o engine em volta do kernel.
+
+## Nós (`nodes`)
+
+Cada tipo de nó é um subpacote público (`nodes/condition`, `nodes/http`) com `Spec` e `Executor`, registrado explicitamente no `internal/app`, nunca em `init()` (ADR 0007). `nodes` é folha: não importa nenhum módulo.
+
+## Checklist de um módulo novo
+
+- [ ] `internal/modules/<m>/` com `module.go` e `migrations/` (o `<m>.go` com a facade só nasce quando outro módulo precisar dele)
+- [ ] Tabelas com `workspace_id` quando o dado pertence a um workspace
+- [ ] `Schema` com o nome do módulo; pool aberto no `internal/app/app.go` e checado no `/readyz`
+- [ ] Migrations registradas em `internal/app/migrate.go`
+- [ ] Regra no `depguard` dizendo o que o módulo **não** pode importar, e uma sonda em `scripts/verify-boundaries.sh`
+- [ ] Linha nova no diagrama de dependências deste arquivo e do `02-architecture.md`
+- [ ] `task check` verde

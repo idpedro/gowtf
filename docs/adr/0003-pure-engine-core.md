@@ -1,6 +1,6 @@
 # ADR 0003: Núcleo da engine como função pura
 
-- **Status:** Proposto
+- **Status:** Aceito
 - **Data:** 2026-10-27
 
 ## Contexto

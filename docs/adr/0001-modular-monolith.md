@@ -1,6 +1,6 @@
 # ADR 0001: Monólito modular com papéis de deploy
 
-- **Status:** Proposto
+- **Status:** Aceito
 - **Data:** 2026-10-27
 
 ## Contexto

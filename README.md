@@ -17,7 +17,21 @@ O mesmo schema alimenta a validação na entrada, o autocomplete no editor e a c
 
 ## Status
 
-Fase de design. A documentação abaixo descreve o produto, a arquitetura e o plano de construção.
+**M0 · Fundação** concluído: layout do monólito modular, fronteiras verificadas no CI, Postgres com um schema por módulo e o admin conversando com a API. Próximo: **M1**, o núcleo puro da engine. Plano completo em [08 · Milestones](docs/08-milestones.md).
+
+## Rodar
+
+Requisitos: Go 1.27, Node 24, pnpm e Docker. As ferramentas de desenvolvimento (task, golangci-lint, goose, sqlc) são `go tool` com versão travada em `tools/go.mod`, então nada é instalado globalmente.
+
+```bash
+alias task='go tool -modfile=tools/go.mod task'
+
+task setup     # cria o .env e instala o admin
+task dev       # Postgres + Mailpit, migrations, API (:8080), worker e admin (:3000)
+task check     # o que o CI roda: lint, testes, arch:verify, build e o admin
+```
+
+`task --list` mostra o resto. Convenções para quem vai mexer no código: [AGENTS.md](AGENTS.md).
 
 ## Documentação
 
@@ -34,6 +48,7 @@ Fase de design. A documentação abaixo descreve o produto, a arquitetura e o pl
 | [09 · Guia de leitura](docs/09-reading-guide.md) | Como aplicar cada livro no projeto, com foco na evolução para staff |
 | [10 · Notas de aprendizado](docs/10-learning-notes.md) | Armadilhas e conceitos que valem revisão |
 | [Glossário](docs/glossary.md) | Termos usados na documentação |
+| [Convenções](docs/conventions/) | Como o código é organizado: módulos, ambiente, admin |
 | [ADRs](docs/adr/) | Registro das decisões de arquitetura |
 
 ## Épicos
@@ -51,11 +66,11 @@ Fase de design. A documentação abaixo descreve o produto, a arquitetura e o pl
 | **The Lost Art of Keeping a Secret** · Auth | *The Lost Art of Keeping a Secret* | API keys e assinatura de webhooks |
 | **In the Fade** · Graceful shutdown | *In the Fade* | Workers terminam o que estão fazendo antes de sair |
 
-## Stack prevista
+## Stack
 
 - **Go** (biblioteca padrão para HTTP, `log/slog`, `context`)
 - **PostgreSQL** com **pgx/v5** e **sqlc**, migrations com **goose**
 - Fila própria no Postgres com `FOR UPDATE SKIP LOCKED`
 - **santhosh-tekuri/jsonschema** para validação, **cloudevents/sdk-go** para o envelope
-- **React + React Flow** para o editor (com tempo limitado: a engine é a estrela)
+- **TanStack Start + React + Tailwind v4 + Vite** no admin, com **React Flow** no editor (com tempo limitado: a engine é a estrela)
 - **Mailpit** e **Toxiproxy** no ambiente local e nos experimentos de caos

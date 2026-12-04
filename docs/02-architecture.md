@@ -10,12 +10,13 @@ Por que não microsserviços: a fila e o estado das execuções precisam estar n
 
 | Módulo | Épico | Responsabilidade |
 |---|---|---|
+| **identity** | The Lost Art of Keeping a Secret | Usuários, workspaces, membros e papéis, API keys; implementa a autenticação ([ADR 0010](adr/0010-identity-module.md)) |
 | **events** | No One Knows | Registro de tipos de evento e schemas versionados; ingestão (validação, deduplicação); API do SDK |
 | **workflows** | — | Rascunhos, publicação e o **compilador**: validação do grafo, propagação de tipos, checagem de expressões, versões imutáveis |
 | **engine** | Go With the Flow | Casamento de gatilhos, execuções, fila, workers e o núcleo puro |
 | **nodes** | Little Sister | Tipos de nó, cada um com duas faces: a **spec** (config, tipos de entrada e saída) e o **executor** |
 | **history** | — | Modelo de leitura para a interface: timeline das execuções, métricas |
-| **platform** | — | Infraestrutura: banco, HTTP, auth e tenancy, logs e tracing |
+| **platform** | — | Infraestrutura: banco, HTTP, logs e tracing; `platform/auth` carrega o `Principal` (workspace + ator) no `context` |
 
 Observações:
 - **O editor é a interface, não o domínio.** No backend, o domínio é a autoria e compilação de workflows (`workflows`).
@@ -32,11 +33,14 @@ Observações:
        └── engine ─┘
              ↑
           history
+
+  identity    fora do grafo: ninguém importa, não importa ninguém
 ```
 
 - `workflows` lê de `events` os schemas para compilar.
 - `engine` lê de `workflows` as versões compiladas e consome de `events` os eventos ingeridos, pela outbox.
 - `history` só lê os dados da engine.
+- `identity` fica fora do grafo. Os módulos sabem quem chama e de qual workspace pelo `auth.Principal` no `context`, e o `internal/app` liga o `identity` como `auth.Authenticator`.
 - **Sem ciclos.** Se um módulo precisar avisar algo a um módulo "acima", isso vai por evento, nunca por import.
 
 ## Regras do monólito modular
@@ -44,7 +48,8 @@ Observações:
 1. **Cada módulo é dono das próprias tabelas.** Um schema do Postgres por módulo (`events.*`, `workflows.*`, `engine.*`). Um módulo nunca faz SQL nas tabelas de outro; ele chama a API Go do outro módulo.
 2. **Comunicação por interfaces pequenas, declaradas por quem consome.** Exemplo: a engine declara `type VersionLoader interface { Load(ctx context.Context, id string) (CompiledVersion, error) }` e o módulo `workflows` implementa. Nada da cerimônia de `Interface` + `Implementation` para cada service.
 3. **Eventos entre módulos passam pela outbox**, na mesma transação da mudança que os gerou.
-4. **As fronteiras são verificadas no CI**, não só combinadas (veja abaixo).
+4. **Tudo que pertence a um workspace tem `workspace_id`**, e toda query filtra por ele, lido do `auth.Principal`.
+5. **As fronteiras são verificadas no CI**, não só combinadas (veja abaixo).
 
 ## Papéis de deploy
 
@@ -59,21 +64,36 @@ Os workers escalam separadamente da API, sem dividir o código em serviços.
 ## Layout em Go
 
 ```
-cmd/gowtf/        # main com os subcomandos api | worker | migrate
+cmd/gowtf/                    # main: escolhe o papel (api | worker | migrate)
 internal/
-  events/
-  workflows/
-  engine/
-  nodes/
-  history/
-  platform/
-pkg/sdk/          # SDK público em Go (Make It wit Chu)
-web/              # editor em React Flow
-docs/
+  app/                        # composition root: abre um pool por módulo e liga as facades
+  modules/
+    <módulo>/                 # identity, events, workflows, engine, history
+      module.go               # Schema, Migrations(), Deps, New(), Health(), Routes()
+      <módulo>.go             # Facade e tipos do contrato, quando outro módulo precisar
+      migrations/             # goose, dentro do schema do módulo
+      queries/                # entrada do sqlc (a partir do M3)
+      internal/               # agregados; o compilador barra import de fora do módulo
+        <agregado>/
+        store/                # gerado pelo sqlc
+    engine/internal/kernel/   # núcleo puro (ADR 0003)
+    nodes/                    # microkernel de nós, sem estado (ADR 0007)
+  platform/                   # infra sem regra de negócio: config, database, httpx, logx, auth
+pkg/sdk/                      # SDK público em Go (Make It wit Chu)
+web/                          # admin em TanStack Start (ADR 0009)
+tools/                        # go.mod só das ferramentas (task, golangci-lint, goose, sqlc)
+scripts/verify-boundaries.sh  # sondas que provam que as regras de arquitetura rejeitam violações
 ```
 
-- `internal/` é garantido pelo compilador: nada de fora do repositório importa esses pacotes. Só o `pkg/sdk` é público.
-- `internal/` **não impede** que um módulo importe outro aqui dentro. Para isso, use o **`depguard`** do golangci-lint (ou o `go-arch-lint`) com regras como "`engine` não pode importar `history`". Essa regra vira uma *fitness function* no CI.
+As fronteiras são garantidas em três camadas:
+
+1. **Compilador:** o `internal/` de cada módulo só é importável de dentro do próprio módulo. Outro módulo enxerga apenas o pacote raiz (facade e tipos do contrato).
+2. **`depguard`** (`.golangci.yml`): direção das dependências entre módulos, `identity` isolado, `platform` sem módulos de negócio, `kernel` sem I/O, sem log e sem importar outros módulos, `pkg/sdk` sem tipos internos.
+3. **`forbidigo`:** o `kernel` não lê o relógio (`time.Now` e companhia).
+
+O `task arch:verify` coloca arquivos que violam as regras principais (uma sonda por tipo de regra, não uma por par de módulos) e exige que o lint ou o build quebre. Se uma regra parar de funcionar, o CI fica vermelho.
+
+Como construir um módulo e um agregado: [conventions/modules.md](conventions/modules.md).
 
 ## Estilo dos nós: microkernel
 
