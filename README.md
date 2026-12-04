@@ -45,8 +45,6 @@ task check     # o que o CI roda: lint, testes, arch:verify, build e o admin
 | [06 · Concorrência no Postgres](docs/06-postgres-concurrency.md) | `SKIP LOCKED`, níveis de isolamento, *lost update*, *write skew* |
 | [07 · Confiabilidade e caos](docs/07-reliability-and-chaos.md) | Garantias, invariantes, experimentos de caos e game days |
 | [08 · Milestones](docs/08-milestones.md) | Épicos, milestones, entregas e critérios de pronto |
-| [09 · Guia de leitura](docs/09-reading-guide.md) | Como aplicar cada livro no projeto, com foco na evolução para staff |
-| [10 · Notas de aprendizado](docs/10-learning-notes.md) | Armadilhas e conceitos que valem revisão |
 | [Glossário](docs/glossary.md) | Termos usados na documentação |
 | [Convenções](docs/conventions/) | Como o código é organizado: módulos, ambiente, admin |
 | [ADRs](docs/adr/) | Registro das decisões de arquitetura |

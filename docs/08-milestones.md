@@ -85,14 +85,23 @@ No board e nas issues, sempre o nome descritivo junto do nome da música.
 ## M3 · First It Giveth + In the Fade: persistência, fila e workers
 
 **Entregas**
-- Schema SQL (`runs`, `step_executions`, `jobs`, `join_state`) com goose e sqlc.
-- Claim com `SKIP LOCKED` em lote, lease, heartbeat e fencing token.
+- Schema SQL (`runs`, `step_executions`, `jobs`) com goose e sqlc, todas com `workspace_id`.
+- Claim com `SKIP LOCKED` em lote do tamanho das vagas livres, lease, heartbeat e fencing token.
 - Commit atômico (resultado + próximo job).
 - Pool de workers com `errgroup` ou `WaitGroup`.
 - Execução em sequência dos nós compute na mesma transação.
 - Desligamento gracioso com os três contextos e liberação de leases.
 
-**Pronto quando:** o teste de fencing (dois workers, lease forçado a expirar) passa, e um SIGTERM drena sem perder jobs.
+**Decisões (2026-12-04)**
+- **A versão vem do `workflows`:** tabela mínima de versões imutáveis (id, `workspace_id`, grafo compilado, data), com `Publish` e `Version` na facade. O tipo da fronteira é o `workflows.CompiledVersion`, que o engine converte em `kernel.Graph` e guarda em cache. O rascunho e os gatilhos chegam no M6.
+- **Uma execução começa por uma função interna do engine**, que grava a run e o job de início na mesma transação. Sem endpoint: até o despachante do M6, quem chama são os testes.
+- **O caminho dos effects é real; o effect é de teste.** O worker executa nós effect pelo `nodes.Executor`; os testes registram um effect falso que bloqueia, para exercitar heartbeat, fencing e drenagem. O M4 só pluga `http` e `send_mail`.
+- **Lease perdido não é tentativa, e nenhum job pego fica parado** ([ADR 0006](adr/0006-leases-and-fencing.md)). O `attempt` chega com os retries no M4. Até lá, falha de effect falha a execução, e um job que derruba o worker volta à fila a cada lease vencido.
+- **O `join_state` foi para o M5**, que é quem o usa.
+- **O claim pega jobs de qualquer workspace**, como em todas as engines comparadas; a exceção está em [Módulos](conventions/modules.md#workspace-e-quem-está-chamando).
+- O `LISTEN/NOTIFY` continua no M5; até lá, polling com ticker.
+
+**Pronto quando:** o teste de fencing (dois workers, lease forçado a expirar) passa, e um SIGTERM drena sem perder jobs. Fecha com o ADR 0006 aceito.
 
 **Ler junto:** DDIA, "Transações" e "Os problemas dos sistemas distribuídos".
 
@@ -113,7 +122,7 @@ No board e nas issues, sempre o nome descritivo junto do nome da música.
 
 **Entregas**
 - Nó `wait` (duração e data a partir de expressão).
-- Ramos paralelos, `join` com contador atômico e *dead path elimination*.
+- Ramos paralelos, `join` com contador atômico (tabela `join_state`) e *dead path elimination*.
 - `LISTEN/NOTIFY` para acordar workers.
 
 **Pronto quando:** o teste de join com muitas goroutines passa com `-race` em laço, e uma espera sobrevive a um reinício dos workers.
@@ -154,6 +163,7 @@ No board e nas issues, sempre o nome descritivo junto do nome da música.
 - SDK em Go (`Publish` com retry e `id` estável).
 - `identity`: workspaces, membros, API keys por ambiente ([ADR 0010](adr/0010-identity-module.md)). As tabelas de `events`, `workflows` e `engine` já nascem com `workspace_id` desde o M3.
 - HMAC em webhooks.
+- Login do admin (e-mail e senha com cookie, ou magic link): decidir aqui, junto com o `identity`.
 
 **Pronto quando:** um programa de exemplo usando só o SDK publica eventos e dispara workflows.
 
@@ -165,6 +175,7 @@ No board e nas issues, sempre o nome descritivo junto do nome da música.
 - Editor em React Flow com autocomplete vindo do artefato compilado.
 - Timeline de execuções: entrada, saída, erro, tentativas e duração por passo.
 - API REST com *sideloading* por `include` fechado.
+- O módulo `history`: facade do engine ou projeção da outbox. Decidir com ADR no começo do milestone.
 
 **Pronto quando:** é possível montar, publicar e acompanhar um workflow sem tocar na API diretamente.
 

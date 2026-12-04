@@ -126,11 +126,13 @@ type StepResult struct {
 ## Armazenamento
 
 ```sql
-engine.runs            (id, workflow_version_id, status, trigger_event jsonb, created_at, ...)
-engine.step_executions (run_id, node_id, attempt, status, output jsonb, error jsonb, started_at, finished_at)
-engine.jobs            (id, run_id, node_id, status, run_at, attempt, lease_token, locked_until, ...)
-engine.join_state      (run_id, node_id, arrived, expected)
+engine.runs            (id, workspace_id, workflow_version_id, status, current_node, failure, trigger_event jsonb, created_at, started_at, finished_at)
+engine.step_executions (run_id, node_id, status, branch, output jsonb, error jsonb, started_at, finished_at)
+engine.jobs            (id, workspace_id, run_id, node_id, status, run_at, lease_token, locked_until)
+engine.join_state      (run_id, node_id, arrived, expected)   -- M5, com os ramos paralelos
 ```
+
+Cada tabela entra no milestone que a usa: o `attempt` (em `jobs` e `step_executions`) chega com os retries no M4, e o `join_state` com os ramos paralelos no M5.
 
 **Um registro por passo, só com inserções**, em vez de um JSONB único por execução:
 - Ramos paralelos gravam em linhas diferentes, sem sobrescrever um ao outro.
@@ -147,13 +149,14 @@ O `RunContext` é **montado na leitura**: o `trigger_event` mais as saídas dos 
 
 ```go
 type Job struct {
-	ID      string
-	RunID   string
-	NodeID  string
-	RunAt   time.Time
-	Attempt int
+	ID     string
+	RunID  string
+	NodeID string
+	RunAt  time.Time
 }
 ```
+
+- O primeiro job de uma execução é o de início: quem dispara a execução grava a run `pending` e esse job na mesma transação, e é o worker que chama o `Advance`. Toda a lógica roda nos workers; quem dispara só insere.
 
 ### Ciclo de um passo
 
@@ -182,14 +185,16 @@ WITH next AS (
 UPDATE engine.jobs j
 SET status       = 'running',
     locked_until = now() + interval '30 seconds',
-    lease_token  = j.lease_token + 1,                    -- o fencing token: só o claim incrementa
-    attempt      = j.attempt + 1
+    lease_token  = j.lease_token + 1                     -- o fencing token: só o claim incrementa
 FROM next
 WHERE j.id = next.id
-RETURNING j.id, j.run_id, j.node_id, j.lease_token, j.attempt;
+RETURNING j.id, j.run_id, j.node_id, j.lease_token;
 ```
 
 Commit imediato. Detalhes do `SKIP LOCKED` em [06 · Concorrência no Postgres](06-postgres-concurrency.md).
+
+- **O claim não conta tentativa.** Lease perdido (worker morto, pausado ou desligado) é falha da fila, não do passo. O `lease_token` já conta os claims; a tentativa (`attempt`) só existe quando os retries chegarem (M4), e só anda quando o passo falha de verdade. É o que fazem o Inngest, o Zeebe e o Hatchet ([ADR 0006](adr/0006-leases-and-fencing.md)).
+- **O lote nunca é maior que as vagas livres.** Um job pego já está com o prazo correndo; se ficasse esperando atrás de outro numa fila local, sem heartbeat, o lease venceria e outro worker o pegaria. Por isso o `LIMIT` é `min(lote, goroutines livres)`, e cada job pego começa a rodar na hora.
 
 ### 2. Processamento com heartbeat
 
@@ -286,9 +291,20 @@ Analogia: o cartão do quarto de hotel. O check-in dá o cartão 8; pedir mais t
 
 **O problema:** um worker com lease pode ser pausado (throttling de CPU do container, VM suspensa, swap, partição de rede, ou simplesmente um passo que dura mais que o lease). Ele não percebe que foi pausado. O lease expira, outro worker pega o job, e quando o primeiro volta, faz o commit também.
 
+```
+10:00:00  worker A pega o job 42           lease_token = 7, prazo 10:00:30
+10:00:05  A começa o passo... e congela (pausa de 40s)
+10:00:30  o prazo vence (A não renovou)
+10:00:31  worker B pega o job 42           lease_token = 8
+10:00:35  B grava o resultado              UPDATE ... WHERE lease_token = 8  → ok
+10:00:45  A acorda e tenta gravar          UPDATE ... WHERE lease_token = 7  → 0 linhas, rollback
+```
+
 **Por que "conferir antes de gravar" não resolve:** é *check-then-act*. A pausa pode acontecer entre a conferência e a gravação. **Quem confere tem que ser o recurso que recebe a escrita.**
 
 **A solução:** um número que só cresce, concedido a cada claim. O recurso (o Postgres, no `WHERE lease_token = $2`) rejeita escritas com token antigo.
+
+**Por que um número, e não o id do worker:** o mesmo processo pode pegar de novo, em outra goroutine, um job que ele mesmo perdeu. O id seria igual; o token não.
 
 **O limite:** o fencing protege o **estado interno**, não o mundo externo. Se o worker pausado já tinha enviado o e-mail antes de pausar, o e-mail saiu. Para efeitos externos, a proteção é a **chave de idempotência**:
 
@@ -298,6 +314,21 @@ Analogia: o cartão do quarto de hotel. O check-in dá o cartão 8; pedir mais t
 | Chave de idempotência | Efeitos externos: e-mail, webhook | `run_id:node_id`, **igual** entre as tentativas |
 
 Referência: DDIA, capítulo "Os problemas dos sistemas distribuídos"; e o artigo do Kleppmann "How to do distributed locking" (2016), sobre o Redlock não ter fencing tokens.
+
+## Duplicação: quatro riscos, quatro proteções
+
+"Idempotência" não é um mecanismo só. Cada forma de duplicar tem a sua proteção, e o `SKIP LOCKED` cobre só a primeira.
+
+| Risco | Proteção | Quando |
+|---|---|---|
+| Dois workers pegam o mesmo job no mesmo instante | `FOR UPDATE SKIP LOCKED` no claim; depois do commit, o lease (o claim só pega `running` com prazo vencido) | M3 |
+| Um worker lento ou pausado perde o job e depois volta e grava | Fencing token no `WHERE` do heartbeat e do commit | M3 |
+| O efeito externo acontece duas vezes (o e-mail sai duas vezes) | Chave de idempotência `run_id:node_id`, igual entre tentativas, e o registro `attempting` | M4 |
+| O mesmo evento chega duas vezes e dispara duas execuções | Chave única do evento na ingestão (`workspace_id`, `source`, `id`) e do par evento + gatilho na criação da execução | M6 |
+
+E uma quinta, no kernel, desde o M1: resultado para um nó que a execução não está esperando não faz nada, então um resultado repetido não avança a execução duas vezes.
+
+Enquanto os grafos forem lineares, cada execução tem um job de cada vez: dois workers só disputam a mesma execução no caso do worker pausado, que o fencing cobre. Com ramos paralelos (M5), dois jobs da mesma execução rodam juntos, e entram o contador do join e o lock na linha da run.
 
 ## Idempotência e efeitos colaterais
 
@@ -379,7 +410,7 @@ Dois updates seguidos na mesma entidade (`STARTED` e depois `DONE`) podem ser pr
 ```
 SIGTERM
   ├─ 1. para de pegar jobs novos (imediato)
-  ├─ 2. libera os jobs pegos em lote que nem começaram
+  ├─ 2. libera um job pego que não chegou a começar (só na corrida entre o claim e o sinal)
   ├─ 3. deixa os jobs em andamento terminarem, COM os heartbeats rodando (prazo de graça)
   ├─ 4a. todos terminaram → commit normal → sai
   └─ 4b. o prazo acabou → cancela os nós restantes → libera os leases → sai
@@ -409,18 +440,27 @@ func (w *Worker) Run(sigCtx context.Context) error {
 	procCtx, hardStop := context.WithCancel(context.WithoutCancel(sigCtx))
 	defer hardStop()
 
+	slots := make(chan struct{}, w.concurrency) // uma vaga por goroutine
 	var wg sync.WaitGroup
-	for range w.concurrency {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			w.loop(sigCtx, procCtx)
-		}()
+
+	for sigCtx.Err() == nil {
+		free := w.concurrency - len(slots)
+		jobs, err := w.store.Claim(sigCtx, min(w.batchSize, free))
+		if err != nil || len(jobs) == 0 {
+			w.waitForWork(sigCtx) // ticker (NOTIFY no M5) ou uma vaga liberada; acorda com o sinal
+			continue
+		}
+		for _, job := range jobs {
+			slots <- struct{}{} // nunca bloqueia: o lote cabe nas vagas
+			wg.Add(1)
+			go func() {
+				defer func() { <-slots; wg.Done() }()
+				w.handle(procCtx, job)
+			}()
+		}
 	}
 
-	<-sigCtx.Done()
 	slog.Info("shutdown: draining in-flight jobs", "grace", w.grace)
-
 	drained := make(chan struct{})
 	go func() { wg.Wait(); close(drained) }()
 
@@ -434,24 +474,10 @@ func (w *Worker) Run(sigCtx context.Context) error {
 	}
 	return nil
 }
-
-func (w *Worker) loop(sigCtx, procCtx context.Context) {
-	for sigCtx.Err() == nil {
-		jobs, err := w.store.Claim(sigCtx, w.batchSize)
-		if err != nil || len(jobs) == 0 {
-			w.waitForWork(sigCtx) // NOTIFY ou ticker, mas acorda com o sinal
-			continue
-		}
-		for i, job := range jobs {
-			if sigCtx.Err() != nil {
-				w.releaseAll(jobs[i:]) // devolve o que nem começou
-				return
-			}
-			w.handle(procCtx, job)
-		}
-	}
-}
 ```
+
+- Uma goroutine só faz o claim e entrega cada job a uma vaga livre. Nenhum job pego fica parado esperando: todos começam na hora, com heartbeat.
+- Se o `Claim` voltar com jobs depois que o sinal chegou (a corrida entre o claim e o SIGTERM), eles são liberados na hora em vez de começar.
 
 Na parada forçada, o `handle` libera o lease com um contexto que não foi cancelado:
 
@@ -464,9 +490,9 @@ if errors.Is(runErr, context.Canceled) && procCtx.Err() != nil {
 ```
 
 ```sql
--- Release: interrupção não conta como tentativa
+-- Release: devolve o job; interrupção não é tentativa, então não há contador a corrigir
 UPDATE engine.jobs
-SET status = 'pending', locked_until = NULL, attempt = attempt - 1
+SET status = 'pending', locked_until = NULL
 WHERE id = $1 AND lease_token = $2 AND status = 'running';
 ```
 

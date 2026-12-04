@@ -76,6 +76,7 @@ identity: fora do grafo (ADR 0010)
 - Ninguém importa o `identity`. Quem chama e de qual workspace vem de `auth.FromContext(ctx)`, preenchido pelo `auth.Require` nas rotas. O `Authenticator` devolve um erro que embrulha `auth.ErrUnauthenticated` para credencial ruim (vira 401); qualquer outro erro é falha de infraestrutura e vira 500.
 - Tabela que pertence a um workspace tem `workspace_id` (ID simples, sem foreign key), e o repositório recebe o `workspaceID` em **todo** método e filtra por ele. Não existe método de repositório que liste "tudo".
 - Teste de integração de repositório sempre grava dados de dois workspaces e confere que um não enxerga o outro.
+- **Exceção: o claim da fila do engine.** O worker pega o próximo job de qualquer workspace, porque a fila é uma só e escolher o workspace antes seria uma consulta a mais por claim (todas as engines comparadas no [ADR 0006](../adr/0006-leases-and-fencing.md) fazem assim). O job carrega o `workspace_id`, e daí em diante toda leitura e escrita da execução filtra por ele. Justiça entre workspaces, quando vier, é uma regra no claim, não um filtro por chamador.
 
 ## O núcleo puro (`engine/internal/kernel`)
 
