@@ -7,7 +7,7 @@ vars:
 
 tasks:
   default:
-    cmds: [task --list]
+    cmds: ["{{.TASK_EXE}} --list"]
     silent: true
 
   setup:

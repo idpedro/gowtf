@@ -21,17 +21,84 @@ O mesmo schema alimenta a validação na entrada, o autocomplete no editor e a c
 
 ## Rodar
 
-Requisitos: Go 1.27, Node 24, pnpm e Docker. As ferramentas de desenvolvimento (task, golangci-lint, goose, sqlc) são `go tool` com versão travada em `tools/go.mod`, então nada é instalado globalmente.
+Requisitos: Go 1.27, Node 24, pnpm e Docker. As ferramentas de desenvolvimento (task, golangci-lint, goose, sqlc) rodam com `go tool` e têm a versão travada em `tools/go.mod`, então nada é instalado globalmente. Para não digitar o comando inteiro, crie um alias (vale para a sessão do terminal; ponha no `~/.zshrc` ou `~/.bashrc` para ficar):
 
 ```bash
 alias task='go tool -modfile=tools/go.mod task'
-
-task setup     # cria o .env e instala o admin
-task dev       # Postgres + Mailpit, migrations, API (:8080), worker e admin (:3000)
-task check     # o que o CI roda: lint, testes, arch:verify, build e o admin
+task             # lista as tasks
 ```
 
-`task --list` mostra o resto. Convenções para quem vai mexer no código: [AGENTS.md](AGENTS.md).
+### Primeira vez
+
+```bash
+task setup       # copia .env.example para .env (sem sobrescrever) e instala o admin
+task dev         # Postgres + Mailpit, migrations, e então API, worker e admin juntos
+```
+
+| Serviço | Endereço |
+|---|---|
+| API | http://127.0.0.1:8080 (`/healthz`, `/readyz`) |
+| Admin | http://127.0.0.1:3000 (chama a API por `/api`) |
+| Mailpit | http://127.0.0.1:58025 (web), `127.0.0.1:51025` (SMTP) |
+| Postgres | `127.0.0.1:56432`, usuário, senha e banco `gowtf` |
+
+As portas fogem do padrão para rodar ao lado de outros projetos, e só escutam em `127.0.0.1`.
+
+### Peça por peça
+
+```bash
+task infra:up            # Postgres e Mailpit, esperando os healthchecks
+task migrate             # migrations de todos os módulos (cada um no próprio schema)
+task api                 # só a API
+task worker              # só o worker
+task web                 # só o admin
+task infra:down          # para a infra; task infra:down -- -v apaga o banco
+```
+
+### Ver a engine funcionando
+
+Até o M6 não há endpoint nem gatilho que inicie uma execução: o worker sobe e espera jobs. O caminho para ver a engine rodar são os testes de integração, que publicam um workflow, iniciam execuções e passam por condição, effect, fencing com dois workers e desligamento:
+
+```bash
+task infra:up
+task test                                  # tudo, com -race
+
+set -a; . ./.env; set +a                   # fora do task, carregue o .env antes
+go test -v ./internal/modules/engine/      # só a engine, mostrando cada teste
+```
+
+Os testes que precisam do banco são pulados quando `DATABASE_URL` não está definido. Cada um migra um schema próprio, com nome aleatório, e o apaga no fim.
+
+### Antes de commitar
+
+```bash
+task check       # o que o CI roda: lint (com fronteiras e sqlc diff), testes, arch:verify, build e o admin
+task fmt         # formata o código Go
+task db:new MODULE=engine NAME=create_x    # migration nova num módulo
+task db:generate                           # regenera o código do sqlc
+```
+
+### Variáveis de ambiente
+
+Um `.env` na raiz alimenta o Docker Compose, o Taskfile e o admin. Pelo `task`, o `.env` é carregado; o binário rodando sozinho (`go run ./cmd/gowtf api`) só enxerga o ambiente do processo. O processo valida tudo na subida e lista todas as variáveis inválidas de uma vez.
+
+| Variável | Padrão | Para que serve |
+|---|---|---|
+| `DATABASE_URL` | obrigatória | Conexão do Postgres. Cada módulo abre o próprio pool, com `search_path` no seu schema |
+| `HTTP_ADDR` | `:8080` | Endereço da API |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn` ou `error` |
+| `LOG_FORMAT` | `json` | `json` ou `text` |
+| `DB_MAX_CONNS_PER_MODULE` | `4` | Conexões por módulo; a soma de módulos e processos precisa caber no limite do Postgres |
+| `WORKER_CONCURRENCY` | `4` | Passos em paralelo por worker |
+| `WORKER_BATCH_SIZE` | `10` | Máximo de jobs por claim; o claim nunca pega mais que as vagas livres |
+| `SHUTDOWN_TIMEOUT` | `25s` | Prazo para a API e o worker terminarem o que estão fazendo depois de um SIGTERM; abaixo dos 30s do Kubernetes |
+| `PG_PORT` | `56432` | Porta do Postgres no host (Compose) |
+| `MAILPIT_SMTP_PORT` / `MAILPIT_WEB_PORT` | `51025` / `58025` | Portas do Mailpit no host (Compose) |
+| `GOWTF_API_URL` | `http://127.0.0.1:8080` | Para onde o admin encaminha `/api` em dev |
+
+O `.env.example` traz os valores de dev (logs em texto e em `debug`, API só em `127.0.0.1`). Como as variáveis são lidas e como criar uma nova: [Ambiente](docs/conventions/environment.md).
+
+Convenções para quem vai mexer no código: [AGENTS.md](AGENTS.md).
 
 ## Documentação
 
