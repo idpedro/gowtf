@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"net/http"
 	"net/url"
 	"slices"
 	"strings"
@@ -32,7 +34,7 @@ var Spec = nodes.Spec{
 
 type Config struct {
 	Method  string
-	URL     string
+	URL     *url.URL
 	Headers map[string]string
 	Body    json.RawMessage
 	Timeout time.Duration
@@ -63,12 +65,12 @@ func Parse(raw json.RawMessage) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	c := Config{Method: strings.ToUpper(r.Method), URL: r.URL, Headers: r.Headers, Timeout: DefaultTimeout}
+	c := Config{Method: strings.ToUpper(r.Method), Headers: r.Headers, Timeout: DefaultTimeout}
 
 	if !slices.Contains(methods, c.Method) {
 		return Config{}, &ConfigError{Field: "method", Detail: fmt.Sprintf("%q is not one of %s", r.Method, strings.Join(methods, ", "))}
 	}
-	if err := checkURL(r.URL); err != nil {
+	if c.URL, err = parseURL(r.URL); err != nil {
 		return Config{}, err
 	}
 	if err := checkHeaders(r.Headers); err != nil {
@@ -107,32 +109,44 @@ func decode(raw json.RawMessage) (rawConfig, error) {
 	return r, nil
 }
 
-func checkURL(s string) error {
+func parseURL(s string) (*url.URL, error) {
 	u, err := url.Parse(s)
 	switch {
 	case s == "":
-		return &ConfigError{Field: "url", Detail: "is required"}
+		return nil, &ConfigError{Field: "url", Detail: "is required"}
 	case err != nil:
-		return &ConfigError{Field: "url", Detail: err.Error()}
+		return nil, &ConfigError{Field: "url", Detail: err.Error()}
 	case u.Scheme != "http" && u.Scheme != "https", u.Host == "":
-		return &ConfigError{Field: "url", Detail: fmt.Sprintf("%q is not an absolute http or https URL", s)}
+		return nil, &ConfigError{Field: "url", Detail: fmt.Sprintf("%q is not an absolute http or https URL", s)}
+	}
+	return u, nil
+}
+
+func checkHeaders(h map[string]string) error {
+	seen := make(map[string]string, len(h))
+	for _, name := range slices.Sorted(maps.Keys(h)) {
+		at := "headers." + name
+		canonical := http.CanonicalHeaderKey(name)
+		first, repeated := seen[canonical]
+		switch {
+		case !isToken(name):
+			return &ConfigError{Field: "headers", Detail: fmt.Sprintf("%q is not a valid header name", name)}
+		case repeated:
+			return &ConfigError{Field: at, Detail: fmt.Sprintf("repeats %q, header names are case-insensitive", first)}
+		case canonical == idempotencyHeader:
+			return &ConfigError{Field: at, Detail: "is set by the engine on every call"}
+		case hasControl(h[name]):
+			return &ConfigError{Field: at, Detail: "has a control character other than a tab"}
+		}
+		seen[canonical] = name
 	}
 	return nil
 }
 
-func checkHeaders(h map[string]string) error {
-	for name, value := range h {
-		at := "headers." + name
-		switch {
-		case !isToken(name):
-			return &ConfigError{Field: "headers", Detail: fmt.Sprintf("%q is not a valid header name", name)}
-		case strings.EqualFold(name, idempotencyHeader):
-			return &ConfigError{Field: at, Detail: "is set by the engine on every call"}
-		case strings.ContainsAny(value, "\r\n\x00"):
-			return &ConfigError{Field: at, Detail: "has a line break or a NUL character"}
-		}
-	}
-	return nil
+func hasControl(value string) bool {
+	return strings.ContainsFunc(value, func(r rune) bool {
+		return (r < ' ' && r != '\t') || r == 0x7f
+	})
 }
 
 func isToken(s string) bool {

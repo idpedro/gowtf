@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"syscall"
 	"time"
@@ -54,40 +55,43 @@ func (e *Executor) Execute(ctx context.Context, call nodes.Call) (map[string]any
 	ctx, cancel := context.WithTimeout(ctx, c.Timeout)
 	defer cancel()
 
-	req, err := c.request(ctx, call.IdempotencyKey)
+	target := c.Method + " " + redact(c.URL)
+
+	req, err := newRequest(ctx, c, call.IdempotencyKey)
 	if err != nil {
-		return nil, nodes.Permanent(err)
+		return nil, nodes.Permanent(fmt.Errorf("http: build the request %s: %w", target, withoutURL(err)))
 	}
 	resp, err := e.client.Do(req)
-	switch {
-	case errors.Is(err, ErrBlockedAddress):
-		return nil, nodes.Permanent(err)
-	case err != nil:
+	if err != nil {
+		err = fmt.Errorf("http: %s: %w", target, withoutURL(err))
+		if errors.Is(err, ErrBlockedAddress) {
+			return nil, nodes.Permanent(err)
+		}
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if err := statusError(c, resp); err != nil {
+	if err := statusError(target, resp); err != nil {
 		return nil, err
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("http: read the response of %s %s: %w", c.Method, c.URL, err)
+		return nil, fmt.Errorf("http: read the response of %s: %w", target, err)
 	}
 	if len(body) > maxResponseBytes {
-		return nil, nodes.Permanent(fmt.Errorf("http: the response of %s %s is larger than %d bytes", c.Method, c.URL, maxResponseBytes))
+		return nil, nodes.Permanent(fmt.Errorf("http: the response of %s is larger than %d bytes", target, maxResponseBytes))
 	}
 	return map[string]any{"status": resp.StatusCode, "body": decodeBody(resp.Header.Get("Content-Type"), body)}, nil
 }
 
-func (c Config) request(ctx context.Context, idempotencyKey string) (*http.Request, error) {
+func newRequest(ctx context.Context, c Config, idempotencyKey string) (*http.Request, error) {
 	var body io.Reader
 	if c.Body != nil {
 		body = bytes.NewReader(c.Body)
 	}
-	req, err := http.NewRequestWithContext(ctx, c.Method, c.URL, body)
+	req, err := http.NewRequestWithContext(ctx, c.Method, c.URL.String(), body)
 	if err != nil {
-		return nil, fmt.Errorf("http: build the request: %w", err)
+		return nil, err
 	}
 	if c.Body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -99,12 +103,26 @@ func (c Config) request(ctx context.Context, idempotencyKey string) (*http.Reque
 	return req, nil
 }
 
-func statusError(c Config, resp *http.Response) error {
+func redact(u *url.URL) string {
+	r := *u
+	r.RawQuery, r.ForceQuery, r.Fragment, r.RawFragment = "", false, "", ""
+	return r.Redacted()
+}
+
+func withoutURL(err error) error {
+	var uerr *url.Error
+	if errors.As(err, &uerr) {
+		return uerr.Err
+	}
+	return err
+}
+
+func statusError(target string, resp *http.Response) error {
 	code := resp.StatusCode
 	if code < 400 {
 		return nil
 	}
-	err := fmt.Errorf("http: %s %s responded %s", c.Method, c.URL, resp.Status)
+	err := fmt.Errorf("http: %s responded %s", target, resp.Status)
 	if code >= 500 || code == http.StatusRequestTimeout || code == http.StatusTooManyRequests {
 		return err
 	}

@@ -3,6 +3,7 @@ package http_test
 import (
 	"encoding/json"
 	"errors"
+	"net/url"
 	"reflect"
 	"testing"
 	"time"
@@ -23,7 +24,7 @@ func TestParseAcceptsAFullConfig(t *testing.T) {
 	}
 	want := httpnode.Config{
 		Method:  "POST",
-		URL:     "https://erp.example.com/orders?source=gowtf",
+		URL:     &url.URL{Scheme: "https", Host: "erp.example.com", Path: "/orders", RawQuery: "source=gowtf"},
 		Headers: map[string]string{"Authorization": "Bearer t0ken", "X-Tenant": "acme"},
 		Body:    json.RawMessage(`{"order": 42}`),
 		Timeout: 5 * time.Second,
@@ -40,6 +41,13 @@ func TestParseFillsTheDefaults(t *testing.T) {
 	}
 	if got.Timeout != httpnode.DefaultTimeout || got.Body != nil || got.Headers != nil {
 		t.Errorf("config = %+v, want the default timeout, no body and no headers", got)
+	}
+}
+
+func TestParseAcceptsATabInAHeaderValue(t *testing.T) {
+	got, err := httpnode.Parse(json.RawMessage(`{"method":"GET","url":"http://erp.example.com","headers":{"X-Note":"a\tb"}}`))
+	if err != nil || got.Headers["X-Note"] != "a\tb" {
+		t.Errorf("Parse = %+v, %v; want the tab accepted", got, err)
 	}
 }
 
@@ -69,6 +77,10 @@ func TestParseRejectsAnInvalidConfigPointingAtTheField(t *testing.T) {
 		{name: "timeout as a number", cfg: `{"method":"GET","url":"https://erp.example.com","timeout":10}`, field: "timeout"},
 		{name: "header with an invalid name", cfg: `{"method":"GET","url":"https://erp.example.com","headers":{"X Tenant":"acme"}}`, field: "headers"},
 		{name: "header with a line break", cfg: `{"method":"GET","url":"https://erp.example.com","headers":{"X-Tenant":"acme\r\nHost: evil"}}`, field: "headers.X-Tenant"},
+		{name: "header with a control character", cfg: `{"method":"GET","url":"https://erp.example.com","headers":{"X-Tenant":"ac\u0001me"}}`, field: "headers.X-Tenant"},
+		{name: "header with a DEL character", cfg: `{"method":"GET","url":"https://erp.example.com","headers":{"X-Tenant":"acme\u007f"}}`, field: "headers.X-Tenant"},
+		{name: "header with a NUL character", cfg: `{"method":"GET","url":"https://erp.example.com","headers":{"X-Tenant":"acme\u0000"}}`, field: "headers.X-Tenant"},
+		{name: "header repeated in another case", cfg: `{"method":"GET","url":"https://erp.example.com","headers":{"X-A":"1","x-a":"2"}}`, field: "headers.x-a"},
 		{name: "header that the engine sets", cfg: `{"method":"GET","url":"https://erp.example.com","headers":{"idempotency-key":"mine"}}`, field: "headers.idempotency-key"},
 		{name: "unknown field", cfg: `{"method":"GET","url":"https://erp.example.com","tmeout":"5s"}`, field: ""},
 		{name: "not an object", cfg: `["GET"]`, field: ""},

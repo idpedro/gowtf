@@ -1,6 +1,7 @@
 package http
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -205,27 +206,73 @@ func answering(status int) func(t *testing.T) Config {
 	}
 }
 
-func TestTheResponseIsReadUpToTheLimit(t *testing.T) {
+func TestAResponseAtTheLimitIsRead(t *testing.T) {
+	s := server(t, respond(http.StatusOK, "text/plain", strings.Repeat("a", maxResponseBytes)))
+
+	out, err := newExecutor(nil).Execute(t.Context(), call(get(t, s.URL)))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if body, _ := out["body"].(string); len(body) != maxResponseBytes {
+		t.Errorf("body has %d bytes, want %d", len(body), maxResponseBytes)
+	}
+}
+
+func TestAnEndlessResponseIsCutAtTheLimit(t *testing.T) {
+	s := server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		chunk := []byte(strings.Repeat("a", 32<<10))
+		for r.Context().Err() == nil {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+		}
+	}))
+	c := config(t, `{"method":"GET","url":"`+s.URL+`","timeout":"1s"}`)
+
+	_, err := newExecutor(nil).Execute(t.Context(), call(c))
+	if !isPermanent(err) {
+		t.Errorf("err = %v, want a permanent error for the size", err)
+	}
+}
+
+func TestErrorsDoNotLeakTheCredentialsOrTheQuery(t *testing.T) {
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closed.Close()
 	tests := []struct {
 		name string
-		size int
-		ok   bool
+		host string
 	}{
-		{name: "at the limit", size: maxResponseBytes, ok: true},
-		{name: "above the limit", size: maxResponseBytes + 1, ok: false},
+		{name: "error status", host: server(t, respond(http.StatusNotFound, "", "")).Listener.Addr().String()},
+		{name: "connection refused", host: closed.Listener.Addr().String()},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			s := server(t, respond(http.StatusOK, "text/plain", strings.Repeat("a", tt.size)))
+			c := get(t, "http://user:hunter2@"+tt.host+"/orders?api_key=SECRET")
 
-			_, err := newExecutor(nil).Execute(t.Context(), call(get(t, s.URL)))
-			if tt.ok && err != nil {
-				t.Errorf("unexpected error: %v", err)
+			_, err := newExecutor(nil).Execute(t.Context(), call(c))
+			if err == nil {
+				t.Fatal("want an error")
 			}
-			if !tt.ok && !isPermanent(err) {
-				t.Errorf("err = %v, want a permanent error", err)
+			msg := err.Error()
+			if strings.Contains(msg, "hunter2") || strings.Contains(msg, "api_key") || strings.Contains(msg, "SECRET") {
+				t.Errorf("err = %q, leaks the password or the query", msg)
+			}
+			if !strings.HasPrefix(msg, "http: GET http://user:xxxxx@"+tt.host+"/orders") {
+				t.Errorf("err = %q, want the method and the redacted URL", msg)
 			}
 		})
+	}
+}
+
+func TestATransportErrorKeepsItsCause(t *testing.T) {
+	slow := server(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
+	c := config(t, `{"method":"GET","url":"`+slow.URL+`","timeout":"50ms"}`)
+
+	_, err := newExecutor(nil).Execute(t.Context(), call(c))
+	if !errors.Is(err, context.DeadlineExceeded) || isPermanent(err) {
+		t.Errorf("err = %v, want a transient error wrapping context.DeadlineExceeded", err)
 	}
 }
 
