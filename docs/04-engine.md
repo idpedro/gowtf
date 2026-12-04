@@ -129,10 +129,11 @@ type StepResult struct {
 engine.runs            (id, workspace_id, workflow_version_id, status, current_node, failure, trigger_event jsonb, created_at, started_at, finished_at)
 engine.step_executions (workspace_id, run_id, node_id, status, branch, output jsonb, error jsonb, started_at, finished_at)
 engine.jobs            (id, workspace_id, run_id, node_id, status, run_at, lease_token, locked_until, attempt, last_error)
+engine.step_attempts   (workspace_id, run_id, node_id, attempt, lease_token, started_at, finished_at, outcome, error)
 engine.join_state      (run_id, node_id, arrived, expected)   -- M5, com os ramos paralelos
 ```
 
-Cada tabela entra no milestone que a usa: o `attempt` e o `last_error` dos jobs chegaram com os retries no M4, e o `join_state` chega com os ramos paralelos no M5. O `step_executions` não tem `attempt`: as tentativas que falharam passageiramente não viram passo, então o histórico tem um passo por nó, com o resultado final; quantas tentativas ele levou está no job.
+Cada tabela entra no milestone que a usa: o `attempt` e o `last_error` dos jobs chegaram com os retries no M4, o `step_attempts` com o efeito incerto, também no M4, e o `join_state` chega com os ramos paralelos no M5. O `step_executions` não tem `attempt`: as tentativas que falharam passageiramente não viram passo, então o histórico tem um passo por nó, com o resultado final. Cada tentativa, com o início e o desfecho, fica no `step_attempts` ([Tentativas e efeito incerto](#tentativas-e-efeito-incerto)).
 
 **Um registro por passo, só com inserções**, em vez de um JSONB único por execução:
 - Ramos paralelos gravam em linhas diferentes, sem sobrescrever um ao outro.
@@ -165,11 +166,11 @@ type Job struct {
 ### Ciclo de um passo
 
 ```
-goroutine do job      │ tx1: claim → commit │ ── executa o nó (sem tx aberta) ── │ tx3: commit do resultado │
-goroutine heartbeat   │                     │  update ··· update ··· update │ (encerrada antes da tx3)
+goroutine do job      │ tx1: claim → commit │ registra a tentativa │ ── executa o nó (sem tx aberta) ── │ tx3: commit do resultado │
+goroutine heartbeat   │                     │                      │  update ··· update ··· update │ (encerrada antes da tx3)
 ```
 
-São três transações curtas e independentes. **O nó executa sem transação aberta**, porque:
+São transações curtas e independentes; a tentativa de um effect é registrada num `INSERT` próprio, logo antes de executar ([Tentativas e efeito incerto](#tentativas-e-efeito-incerto)). **O nó executa sem transação aberta**, porque:
 1. Uma `pgx.Tx` está presa a uma conexão e não pode ser usada por duas goroutines ao mesmo tempo.
 2. Transação longa prende uma conexão do pool e impede o vacuum de limpar linhas mortas.
 3. Um heartbeat dentro de uma transação não confirmada é invisível para os outros workers: o prazo continuaria vencendo para eles.
@@ -292,6 +293,7 @@ Gravar o resultado e enfileirar o próximo passo é **atômico**, porque a fila 
 | Operação | Quando | `lease_token` | `locked_until` |
 |---|---|---|---|
 | **Claim** | Uma vez, ao pegar o job | **Incrementa** | agora + 30s |
+| **Início da tentativa** | Antes de executar um effect | Só confere | — |
 | **Heartbeat** | A cada ~10s, durante o nó | Só confere | agora + 30s |
 | **Commit** | Uma vez, no final | Só confere | — (job vira `done`) |
 | **Reagendar / dead letter** | No lugar do commit, se o effect falhou | Só confere | — (job vira `pending` ou `dead`) |
@@ -334,7 +336,7 @@ Referência: DDIA, capítulo "Os problemas dos sistemas distribuídos"; e o arti
 |---|---|---|
 | Dois workers pegam o mesmo job no mesmo instante | `FOR UPDATE SKIP LOCKED` no claim; depois do commit, o lease (o claim só pega `running` com prazo vencido) | M3 |
 | Um worker lento ou pausado perde o job e depois volta e grava | Fencing token no `WHERE` do heartbeat e do commit | M3 |
-| O efeito externo acontece duas vezes (o e-mail sai duas vezes) | Chave de idempotência `run_id:node_id`, igual entre tentativas, e o registro `attempting` | M4 |
+| O efeito externo acontece duas vezes (o e-mail sai duas vezes) | Chave de idempotência `run_id:node_id`, igual entre tentativas, e a tentativa registrada antes de executar, com a regra do tipo de nó para o efeito incerto | M4 |
 | O mesmo evento chega duas vezes e dispara duas execuções | Chave única do evento na ingestão (`workspace_id`, `source`, `id`) e do par evento + gatilho na criação da execução | M6 |
 
 E uma quinta, no kernel, desde o M1: resultado para um nó que a execução não está esperando não faz nada, então um resultado repetido não avança a execução duas vezes.
@@ -347,7 +349,7 @@ Enquanto os grafos forem lineares, cada execução tem um job de cada vez: dois 
 
 O caso difícil: o provedor aceitou o e-mail e o processo morreu antes de registrar. No retry:
 - **Destino aceita chave de idempotência** (o Stripe aceita): manda a mesma chave, o destino descarta o repetido. Fica efetivamente uma vez.
-- **Destino não aceita** (a API de envio do SendGrid não aceita): registrar `attempting` antes de enviar. No retry, se houver um `attempting` sem resultado: consultar o provedor (por um campo customizado com a chave), aceitar o risco de duplicar, ou aceitar o risco de perder. A decisão é por tipo de nó, e fica documentada.
+- **Destino não aceita** (a API de envio do SendGrid não aceita): a tentativa é registrada antes de enviar. Se outro worker encontrar uma tentativa sem resultado, o efeito pode ter acontecido, e o tipo de nó decide: repetir (aceitar o risco de duplicar) ou parar e avisar (aceitar o risco de perder, com a falha visível). Consultar o provedor por um campo com a chave fica para quando um nó precisar. Como funciona: [Tentativas e efeito incerto](#tentativas-e-efeito-incerto).
 
 Armadilhas descartadas:
 - Colocar o envio e o update na mesma transação do banco: efeitos externos não participam da transação.
@@ -404,6 +406,45 @@ O kernel só vê o resultado final: o passo concluído, ou o passo falho (na dea
 **Só falha do passo conta tentativa.** Desligamento (`Release`) e lease perdido não mexem no `attempt` ([ADR 0006](adr/0006-leases-and-fencing.md)): o próximo worker repete a mesma tentativa, com o mesmo número. Um worker que perdeu o job e tenta reagendá-lo ou enterrá-lo recebe `ErrLeaseLost`, e o job fica como o dono atual deixou.
 
 **A chave de idempotência é calculada, nunca gravada.** `kernel.IdempotencyKey(run_id, node_id)` é a única que monta a chave; o kernel a põe no `RunAction` e o worker a obtém do job (`Job.IdempotencyKey`). Toda tentativa manda a mesma chave e o seu número (`Call.Attempt`, a partir de 1), para o serviço externo reconhecer a repetição.
+
+## Tentativas e efeito incerto
+
+O worker envia o e-mail e a máquina cai antes de gravar que enviou. O lease vence, outro worker pega o job e não tem como saber se o e-mail saiu. A pista é uma tentativa registrada **antes** do efeito e sem resultado **depois**: não há outro jeito de saber que o worker morreu no meio.
+
+**Cada tentativa de um effect é uma linha em `engine.step_attempts`**, com o número da tentativa (`attempt`) e o `lease_token` do claim que a fez. A tabela só recebe o `INSERT` do início e o `UPDATE` que fecha o resultado (sempre com `finished_at IS NULL` no `WHERE`); ela alimenta a timeline da execução no `history`.
+
+| Momento | Escrita | Transação |
+|---|---|---|
+| Antes do `Execute` | `INSERT` da tentativa, aberta (`outcome` nulo) | Própria; um `INSERT ... SELECT` do job com o `lease_token` no `WHERE` e `FOR SHARE`. Zero linhas = `ErrLeaseLost`, e o executor não é chamado |
+| Passo concluído ou com erro permanente | `outcome = completed` ou `failed` | A do `Commit` |
+| Erro passageiro | `outcome = retry`, com o erro | A do `Retry` |
+| Tentativas esgotadas | `outcome = failed`, com o último erro | A do `Bury` |
+| Claim de um job que tem tentativa aberta de um claim anterior | `outcome = uncertain` | A do claim |
+
+- **O resultado vai na mesma transação do passo ou do reagendamento.** Se o desfecho não pode ser gravado, nada é: o job continua `running`, sem passo e sem reagendamento. O `Commit` tira o desfecho do passo que o kernel acrescentou para o nó do job (concluído ou falho, com a mensagem); um job sem tentativa (o de início, um effect que a run não espera, o passo falho por efeito incerto) não fecha nada.
+- **O `FOR SHARE` serializa o início da tentativa com o claim.** Um worker que perdeu o job ou já não registra (o token mudou), ou registra antes de o próximo claim travar a linha do job, e esse claim enxerga a tentativa e a fecha como `uncertain`. O fechamento roda num comando separado do `UPDATE` do claim, na mesma transação, para enxergar uma tentativa confirmada entre os dois.
+- **Um worker atrasado não registra tentativa.** Ele recebe `ErrLeaseLost` e não executa o effect.
+
+### O tipo de nó decide
+
+Quem decide entre repetir e parar é o tipo de nó, não quem monta o workflow, porque é o tipo que sabe se o destino reconhece a repetição. A `Spec` de todo effect declara `OnUncertain` ([05 · Nós](05-nodes-and-type-system.md#registro-em-tempo-de-compilação)):
+
+| Regra | Garante | Quando há tentativa incerta | Exemplo |
+|---|---|---|---|
+| `nodes.Resend` | Pelo menos uma vez | Executa de novo, com a mesma chave de idempotência e o mesmo `Attempt` | `http` com chave de idempotência |
+| `nodes.Fail` | No máximo uma vez | Não chama o executor: o kernel recebe o passo falho "uncertain effect" e a execução termina `failed` | `send_mail` |
+
+- O claim devolve no job se ele tem alguma tentativa `uncertain` (`Job.Uncertain`), contando as fechadas em claims anteriores. Assim, um worker que fechou a tentativa e morreu antes de gravar a falha não deixa o próximo executar um nó `Fail`.
+- A falha por efeito incerto fica visível para alguém decidir; reabrir a execução é o PED-19.
+- Um effect sem `OnUncertain` não sobe: o `Spec.Validate` recusa (`SpecReasonNoUncertainRule`), e o registro entra em pânico na subida apontando o tipo.
+- Desligamento gracioso que interrompe um effect no fim do prazo também deixa a tentativa aberta: o nó pode ter agido antes do cancelamento. O próximo claim a trata como incerta, e a regra do nó vale igual.
+
+### O job que derruba o worker
+
+Um job que mata o worker toda vez (memória demais, por exemplo) voltaria à fila para sempre, porque lease perdido não conta tentativa ([ADR 0006](adr/0006-leases-and-fencing.md)). O limite usa o `lease_token`, que conta os claims: `lease_token − tentativas com resultado` é o número de claims que não chegaram a um resultado, este incluído. Acima do limite (`worker.Options.CrashLimit`, padrão 5), o worker manda o job para a dead letter **sem rodar o passo**, com a run `failed` e o motivo ("claimed 6 times without a result..."). Tentativa com resultado é a que terminou `completed`, `failed` ou `retry`; as `uncertain` não contam.
+
+- O cálculo é feito logo depois de carregar a run, antes do grafo e do executor, e vale para qualquer job, inclusive o de início.
+- Uma liberação no desligamento também é um claim sem resultado. Com o limite em 5, só um job interrompido muitas vezes seguidas chega lá.
 
 ## Ramos paralelos e join
 

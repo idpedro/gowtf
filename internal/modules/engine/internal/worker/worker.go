@@ -23,6 +23,7 @@ type Options struct {
 	PollInterval time.Duration
 	Grace        time.Duration
 	Retry        Retry
+	CrashLimit   int
 }
 
 func DefaultOptions() Options {
@@ -33,16 +34,21 @@ func DefaultOptions() Options {
 		PollInterval: time.Second,
 		Grace:        25 * time.Second,
 		Retry:        DefaultRetry(),
+		CrashLimit:   5,
 	}
 }
 
-const releaseTimeout = 5 * time.Second
+const (
+	releaseTimeout  = 5 * time.Second
+	uncertainEffect = "uncertain effect: an earlier attempt may have run without recording its result"
+)
 
 type queue interface {
 	Claim(ctx context.Context, limit int, lease time.Duration) ([]run.Job, error)
 	ExtendLease(ctx context.Context, job run.Job, lease time.Duration) (bool, error)
 	Release(ctx context.Context, job run.Job) (bool, error)
 	Load(ctx context.Context, workspaceID, runID string) (run.Run, error)
+	StartAttempt(ctx context.Context, job run.Job) error
 	Commit(ctx context.Context, job run.Job, before, after kernel.RunState, cmds []kernel.Command) error
 	Retry(ctx context.Context, job run.Job, delay time.Duration, lastError string) error
 	Bury(ctx context.Context, job run.Job, lastError string, before, after kernel.RunState, cmds []kernel.Command) error
@@ -180,7 +186,7 @@ func (w *Worker) settle(ctx context.Context, job run.Job, before kernel.RunState
 		if err := w.store.Bury(ctx, job, o.reason, before, o.after, o.cmds); err != nil {
 			return fmt.Errorf("move job to the dead letter: %w", err)
 		}
-		log.WarnContext(ctx, "attempts exhausted, job moved to the dead letter", slog.String("error", o.reason))
+		log.WarnContext(ctx, "job moved to the dead letter", slog.String("error", o.reason))
 	}
 	return nil
 }
@@ -207,6 +213,10 @@ func (w *Worker) logFailure(ctx context.Context, log *slog.Logger, err error) {
 }
 
 func (w *Worker) advance(ctx context.Context, job run.Job, r run.Run) (outcome, error) {
+	if claims := job.ClaimsWithoutResult(); claims > int64(w.opts.CrashLimit) {
+		reason := crashed(job, claims)
+		return buried{reason: reason, after: r.State.Abort(w.now(), reason)}, nil
+	}
 	g, err := w.graphs.get(ctx, r.WorkspaceID, r.VersionID)
 	if errors.Is(err, errUnusableVersion) {
 		return advanced{after: r.State.Abort(w.now(), err.Error())}, nil
@@ -224,6 +234,15 @@ func (w *Worker) advance(ctx context.Context, job run.Job, r run.Run) (outcome, 
 	n, ok := g.Node(job.NodeID)
 	if !ok {
 		return advanced{after: r.State.Abort(w.now(), fmt.Sprintf("node %q not found", job.NodeID))}, nil
+	}
+	if job.Uncertain {
+		log := w.log.With(slog.String("job", job.ID), slog.String("run", job.RunID), slog.String("node", n.ID))
+		if spec, _ := w.registry.Spec(n.Type); spec.OnUncertain == nodes.Fail {
+			log.WarnContext(ctx, "uncertain effect, failing the step without running it")
+			now := w.now()
+			return w.step(g, r.State, failed(kernel.StepResult{NodeID: n.ID, Started: now}, now, uncertainEffect)), nil
+		}
+		log.InfoContext(ctx, "uncertain effect, running it again")
 	}
 	a, err := w.execute(ctx, job, n)
 	if err != nil {
@@ -251,6 +270,9 @@ func (w *Worker) execute(ctx context.Context, job run.Job, n kernel.Node) (attem
 	exec, ok := w.registry.Executor(n.Type)
 	if !ok {
 		return attempt{step: failed(step, w.now(), fmt.Sprintf("no executor registered for type %q", n.Type))}, nil
+	}
+	if err := w.store.StartAttempt(ctx, job); err != nil {
+		return attempt{}, fmt.Errorf("record attempt: %w", err)
 	}
 
 	nodeCtx, cancel := context.WithCancel(ctx)
@@ -306,6 +328,14 @@ func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelFunc, job r
 			return
 		}
 	}
+}
+
+func crashed(job run.Job, claims int64) string {
+	what := "the start of the run"
+	if !job.Starts() {
+		what = fmt.Sprintf("node %q", job.NodeID)
+	}
+	return fmt.Sprintf("%s was claimed %d times without a result; it may be crashing the worker", what, claims)
 }
 
 func failed(step kernel.StepResult, now time.Time, reason string) kernel.StepResult {

@@ -14,10 +14,18 @@ const (
 	KindEnd     Kind = "end"
 )
 
+type UncertainRule string
+
+const (
+	Resend UncertainRule = "resend"
+	Fail   UncertainRule = "fail"
+)
+
 type Spec struct {
 	Type        string
 	Kind        Kind
 	Branches    []string
+	OnUncertain UncertainRule
 	ParseConfig func(raw json.RawMessage) (any, error)
 }
 
@@ -29,6 +37,9 @@ const (
 	SpecReasonUnknownKind         SpecReason = "unknown kind"
 	SpecReasonNoBranches          SpecReason = "a compute node must declare its branches"
 	SpecReasonBranchesOnlyCompute SpecReason = "only compute nodes choose a branch"
+	SpecReasonNoUncertainRule     SpecReason = "an effect node must declare OnUncertain"
+	SpecReasonUnknownUncertain    SpecReason = "unknown OnUncertain rule"
+	SpecReasonUncertainOnlyEffect SpecReason = "only effect nodes declare OnUncertain"
 )
 
 type SpecError struct {
@@ -65,5 +76,15 @@ func (s Spec) Validate() error {
 	case s.Kind != KindCompute && len(s.Branches) > 0:
 		return &SpecError{Type: s.Type, Reason: SpecReasonBranchesOnlyCompute}
 	}
-	return nil
+
+	switch {
+	case s.Kind != KindEffect && s.OnUncertain != "":
+		return &SpecError{Type: s.Type, Reason: SpecReasonUncertainOnlyEffect}
+	case s.Kind != KindEffect, s.OnUncertain == Resend, s.OnUncertain == Fail:
+		return nil
+	case s.OnUncertain == "":
+		return &SpecError{Type: s.Type, Reason: SpecReasonNoUncertainRule}
+	default:
+		return &SpecError{Type: s.Type, Reason: SpecReasonUnknownUncertain, Detail: fmt.Sprintf("%q", s.OnUncertain)}
+	}
 }

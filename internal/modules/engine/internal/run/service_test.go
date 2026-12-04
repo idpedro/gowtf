@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"sync"
 	"testing"
 	"time"
@@ -424,5 +425,288 @@ func TestBuryLeavesTheJobAndTheRunUntouchedWhenTheFailedRunCannotBeCommitted(t *
 	}
 	if got, _ := s.Load(t.Context(), "ws-a", id); got.State.Status != kernel.RunPending {
 		t.Errorf("run = %s, want pending", got.State.Status)
+	}
+}
+
+type attemptRow struct {
+	attempt  int
+	token    int64
+	outcome  *string
+	err      *string
+	finished bool
+}
+
+func attemptsOf(t *testing.T, db *pgxpool.Pool, runID string) []attemptRow {
+	t.Helper()
+	rows, err := db.Query(context.Background(), `
+		SELECT attempt, lease_token, outcome, error, finished_at IS NOT NULL
+		FROM step_attempts WHERE run_id = $1 ORDER BY lease_token`, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []attemptRow
+	for rows.Next() {
+		var a attemptRow
+		if err := rows.Scan(&a.attempt, &a.token, &a.outcome, &a.err, &a.finished); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, a)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func (a attemptRow) is(outcome string) bool {
+	return a.finished && a.outcome != nil && *a.outcome == outcome
+}
+
+func effectJob(t *testing.T, s *run.Store, workspaceID string) (string, run.Job) {
+	t.Helper()
+	id := start(t, s, workspaceID)
+	starting := claimOne(t, s, lease)
+	r, err := s.Load(t.Context(), workspaceID, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, cmds := advanced(r.State, time.Now())
+	if err := s.Commit(t.Context(), starting, r.State, after, cmds); err != nil {
+		t.Fatalf("commit the start job: %v", err)
+	}
+	job := claimOne(t, s, lease)
+	if job.NodeID != "notify" {
+		t.Fatalf("claimed %+v, want the notify job", job)
+	}
+	return id, job
+}
+
+func withNotify(before kernel.RunState, status kernel.StepStatus, message string) kernel.RunState {
+	now := time.Now()
+	step := kernel.StepResult{NodeID: "notify", Status: status, Started: now, Finished: now}
+	if message != "" {
+		step.Error = &kernel.StepError{Message: message}
+	}
+	after := before
+	after.Steps = maps.Clone(before.Steps)
+	after.Steps["notify"] = step
+	after.Current = ""
+	return after
+}
+
+func TestStartAttemptRecordsAnOpenAttemptForTheCurrentClaim(t *testing.T) {
+	s, db := setup(t)
+	id, job := effectJob(t, s, "ws-a")
+
+	if err := s.StartAttempt(t.Context(), job); err != nil {
+		t.Fatalf("start attempt: %v", err)
+	}
+	got := attemptsOf(t, db, id)
+	if len(got) != 1 || got[0].attempt != 1 || got[0].token != job.LeaseToken || got[0].finished || got[0].outcome != nil {
+		t.Errorf("attempts = %+v, want one open attempt 1 with token %d", got, job.LeaseToken)
+	}
+}
+
+func TestAStaleWorkerCannotStartAnAttempt(t *testing.T) {
+	s, db := setup(t)
+	id, stale := effectJob(t, s, "ws-a")
+	expireLeases(t, db)
+	claimOne(t, s, lease)
+
+	if err := s.StartAttempt(t.Context(), stale); !errors.Is(err, run.ErrLeaseLost) {
+		t.Errorf("stale start attempt: err = %v, want ErrLeaseLost", err)
+	}
+	if got := attemptsOf(t, db, id); len(got) != 0 {
+		t.Errorf("attempts = %+v, want none", got)
+	}
+}
+
+func TestStartAttemptWaitsForAClaimInProgressAndThenLosesTheJob(t *testing.T) {
+	s, db := setup(t)
+	id, job := effectJob(t, s, "ws-a")
+	claiming, err := db.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = claiming.Rollback(context.Background()) }()
+	if _, err := claiming.Exec(t.Context(), "UPDATE jobs SET lease_token = lease_token + 1 WHERE id = $1", job.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- s.StartAttempt(context.Background(), job) }()
+	select {
+	case err := <-done:
+		t.Fatalf("start attempt returned %v while a claim held the job", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if err := claiming.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := <-done; !errors.Is(err, run.ErrLeaseLost) {
+		t.Errorf("start attempt after the claim: err = %v, want ErrLeaseLost", err)
+	}
+	if got := attemptsOf(t, db, id); len(got) != 0 {
+		t.Errorf("attempts = %+v, want none", got)
+	}
+}
+
+func TestClaimClosesTheOpenAttemptOfAnEarlierClaimAsUncertain(t *testing.T) {
+	s, db := setup(t)
+	id, first := effectJob(t, s, "ws-a")
+	if err := s.StartAttempt(t.Context(), first); err != nil {
+		t.Fatal(err)
+	}
+	expireLeases(t, db)
+
+	second := claimOne(t, s, lease)
+	if !second.Uncertain || second.FinishedAttempts != 0 {
+		t.Errorf("second claim = %+v, want uncertain with no finished attempt", second)
+	}
+	if got := attemptsOf(t, db, id); len(got) != 1 || !got[0].is("uncertain") {
+		t.Errorf("attempts = %+v, want the first one closed as uncertain", got)
+	}
+
+	expireLeases(t, db)
+	third := claimOne(t, s, lease)
+	if !third.Uncertain || third.ClaimsWithoutResult() != 3 {
+		t.Errorf("third claim = %+v, want still uncertain with 3 claims without a result", third)
+	}
+}
+
+func TestClaimLeavesTheAttemptOfARunningJobOpen(t *testing.T) {
+	s, db := setup(t)
+	id, job := effectJob(t, s, "ws-a")
+	if err := s.StartAttempt(t.Context(), job); err != nil {
+		t.Fatal(err)
+	}
+	start(t, s, "ws-a")
+
+	if jobs, err := s.Claim(t.Context(), 10, lease); err != nil || len(jobs) != 1 || jobs[0].Uncertain {
+		t.Fatalf("claim = %+v, %v; want only the other run's start job", jobs, err)
+	}
+	if got := attemptsOf(t, db, id); len(got) != 1 || got[0].finished {
+		t.Errorf("attempts = %+v, want the running attempt still open", got)
+	}
+}
+
+func TestClaimCountsTheAttemptsThatReachedAResult(t *testing.T) {
+	s, db := setup(t)
+	_, job := effectJob(t, s, "ws-a")
+	if err := s.StartAttempt(t.Context(), job); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Retry(t.Context(), job, 0, "mailbox full"); err != nil {
+		t.Fatal(err)
+	}
+	again := claimOne(t, s, lease)
+	if again.FinishedAttempts != 1 || again.Uncertain || again.ClaimsWithoutResult() != 1 {
+		t.Errorf("claim after a retry = %+v, want 1 finished attempt and only itself without a result", again)
+	}
+	if err := s.StartAttempt(t.Context(), again); err != nil {
+		t.Fatal(err)
+	}
+	expireLeases(t, db)
+
+	third := claimOne(t, s, lease)
+	if third.FinishedAttempts != 1 || !third.Uncertain || third.ClaimsWithoutResult() != 2 {
+		t.Errorf("third claim = %+v, want 1 finished attempt, uncertain, 2 claims without a result", third)
+	}
+}
+
+type settlement func(s *run.Store, job run.Job, before kernel.RunState) error
+
+func commitNotify(status kernel.StepStatus, message string) settlement {
+	return func(s *run.Store, job run.Job, before kernel.RunState) error {
+		return s.Commit(context.Background(), job, before, withNotify(before, status, message), nil)
+	}
+}
+
+func retryNotify(s *run.Store, job run.Job, _ kernel.RunState) error {
+	return s.Retry(context.Background(), job, time.Minute, "mailbox full")
+}
+
+func buryNotify(s *run.Store, job run.Job, before kernel.RunState) error {
+	return s.Bury(context.Background(), job, "mailbox full", before, withNotify(before, kernel.StepFailed, "gave up"), nil)
+}
+
+func runningAttempt(t *testing.T) (*run.Store, *pgxpool.Pool, string, run.Job, kernel.RunState) {
+	t.Helper()
+	s, db := setup(t)
+	id, job := effectJob(t, s, "ws-a")
+	if err := s.StartAttempt(t.Context(), job); err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.Load(t.Context(), "ws-a", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, db, id, job, r.State
+}
+
+func TestEachSettlementClosesTheAttemptWithItsOutcome(t *testing.T) {
+	tests := []struct {
+		name    string
+		settle  settlement
+		outcome string
+		err     string
+	}{
+		{name: "commit of a completed step", settle: commitNotify(kernel.StepCompleted, ""), outcome: "completed"},
+		{name: "commit of a failed step", settle: commitNotify(kernel.StepFailed, "invalid address"), outcome: "failed", err: "invalid address"},
+		{name: "retry", settle: retryNotify, outcome: "retry", err: "mailbox full"},
+		{name: "dead letter", settle: buryNotify, outcome: "failed", err: "mailbox full"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s, db, id, job, before := runningAttempt(t)
+
+			if err := tt.settle(s, job, before); err != nil {
+				t.Fatalf("settle: %v", err)
+			}
+			got := attemptsOf(t, db, id)
+			if len(got) != 1 || !got[0].is(tt.outcome) {
+				t.Fatalf("attempts = %+v, want one closed as %s", got, tt.outcome)
+			}
+			if tt.err == "" && got[0].err != nil || tt.err != "" && (got[0].err == nil || *got[0].err != tt.err) {
+				t.Errorf("attempt error = %v, want %q", got[0].err, tt.err)
+			}
+		})
+	}
+}
+
+func TestTheOutcomeIsWrittenInTheSameTransactionAsTheSettlement(t *testing.T) {
+	tests := []struct {
+		name   string
+		settle settlement
+	}{
+		{name: "commit", settle: commitNotify(kernel.StepCompleted, "")},
+		{name: "retry", settle: retryNotify},
+		{name: "dead letter", settle: buryNotify},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s, db, id, job, before := runningAttempt(t)
+			if _, err := db.Exec(t.Context(), "ALTER TABLE step_attempts ADD CONSTRAINT refuse_outcomes CHECK (outcome IS NULL) NOT VALID"); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := tt.settle(s, job, before); err == nil {
+				t.Fatal("settle: expected an error when the outcome cannot be written")
+			}
+			j := jobOf(t, db, job.ID)
+			if j.status != "running" || j.attempt != 1 || j.lastError != nil {
+				t.Errorf("job = %+v, want it running as before", j)
+			}
+			if n := count(t, db, "SELECT count(*) FROM step_executions WHERE node_id = 'notify'"); n != 0 {
+				t.Errorf("notify steps = %d, want 0", n)
+			}
+			if got, _ := s.Load(t.Context(), "ws-a", id); got.State.Status != kernel.RunRunning {
+				t.Errorf("run = %s, want running", got.State.Status)
+			}
+		})
 	}
 }

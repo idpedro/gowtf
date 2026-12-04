@@ -16,6 +16,7 @@ type workerQueue interface {
 	ExtendLease(ctx context.Context, job run.Job, lease time.Duration) (bool, error)
 	Release(ctx context.Context, job run.Job) (bool, error)
 	Load(ctx context.Context, workspaceID, runID string) (run.Run, error)
+	StartAttempt(ctx context.Context, job run.Job) error
 	Commit(ctx context.Context, job run.Job, before, after kernel.RunState, cmds []kernel.Command) error
 	Retry(ctx context.Context, job run.Job, delay time.Duration, lastError string) error
 	Bury(ctx context.Context, job run.Job, lastError string, before, after kernel.RunState, cmds []kernel.Command) error

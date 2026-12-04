@@ -31,8 +31,9 @@ func (stubEffect) Execute(context.Context, nodes.Call) (map[string]any, error) {
 
 func effectSpec(typ string) nodes.Spec {
 	return nodes.Spec{
-		Type: typ,
-		Kind: nodes.KindEffect,
+		Type:        typ,
+		Kind:        nodes.KindEffect,
+		OnUncertain: nodes.Resend,
 		ParseConfig: func(raw json.RawMessage) (any, error) {
 			var r recipient
 			err := json.Unmarshal(raw, &r)

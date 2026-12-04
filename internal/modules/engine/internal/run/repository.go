@@ -173,6 +173,63 @@ func (repository) bury(ctx context.Context, db store.DBTX, j Job, lastError stri
 	return nil
 }
 
+func (repository) closeUncertainAttempts(ctx context.Context, db store.DBTX, jobs []Job) error {
+	if err := store.New(db).CloseUncertainAttempts(ctx, jobIDs(jobs)); err != nil {
+		return fmt.Errorf("close uncertain attempts: %w", err)
+	}
+	return nil
+}
+
+func (repository) summarizeAttempts(ctx context.Context, db store.DBTX, jobs []Job) error {
+	rows, err := store.New(db).SummarizeAttempts(ctx, jobIDs(jobs))
+	if err != nil {
+		return fmt.Errorf("summarize attempts: %w", err)
+	}
+	byJob := make(map[string]store.SummarizeAttemptsRow, len(rows))
+	for _, r := range rows {
+		byJob[r.ID] = r
+	}
+	for i, j := range jobs {
+		r := byJob[j.ID]
+		jobs[i].FinishedAttempts, jobs[i].Uncertain = int(r.Finished), r.Uncertain > 0
+	}
+	return nil
+}
+
+func jobIDs(jobs []Job) []string {
+	ids := make([]string, len(jobs))
+	for i, j := range jobs {
+		ids[i] = j.ID
+	}
+	return ids
+}
+
+func (repository) startAttempt(ctx context.Context, db store.DBTX, j Job) error {
+	n, err := store.New(db).StartAttempt(ctx, store.StartAttemptParams{ID: j.ID, LeaseToken: j.LeaseToken})
+	if err != nil {
+		return fmt.Errorf("start attempt of job %s: %w", j.ID, err)
+	}
+	if n == 0 {
+		return ErrLeaseLost
+	}
+	return nil
+}
+
+func (repository) finishAttempt(ctx context.Context, db store.DBTX, j Job, o outcome, reason string) error {
+	err := store.New(db).FinishAttempt(ctx, store.FinishAttemptParams{
+		Outcome:     string(o),
+		Error:       ref(reason),
+		WorkspaceID: j.WorkspaceID,
+		RunID:       j.RunID,
+		NodeID:      j.NodeID,
+		LeaseToken:  j.LeaseToken,
+	})
+	if err != nil {
+		return fmt.Errorf("finish attempt of job %s: %w", j.ID, err)
+	}
+	return nil
+}
+
 func (repository) extendLease(ctx context.Context, db store.DBTX, j Job, lease time.Duration) (bool, error) {
 	n, err := store.New(db).ExtendLease(ctx, store.ExtendLeaseParams{ID: j.ID, LeaseToken: j.LeaseToken, LeaseMs: lease.Milliseconds()})
 	if err != nil {

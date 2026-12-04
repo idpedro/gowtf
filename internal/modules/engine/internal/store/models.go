@@ -34,6 +34,18 @@ type Run struct {
 	FinishedAt        *time.Time
 }
 
+type StepAttempt struct {
+	WorkspaceID string
+	RunID       string
+	NodeID      string
+	Attempt     int32
+	LeaseToken  int64
+	StartedAt   time.Time
+	FinishedAt  *time.Time
+	Outcome     *string
+	Error       *string
+}
+
 type StepExecution struct {
 	WorkspaceID string
 	RunID       string

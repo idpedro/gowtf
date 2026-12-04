@@ -12,17 +12,29 @@ var (
 )
 
 type Job struct {
-	ID          string
-	WorkspaceID string
-	RunID       string
-	NodeID      string
-	LeaseToken  int64
-	Attempt     int
+	ID               string
+	WorkspaceID      string
+	RunID            string
+	NodeID           string
+	LeaseToken       int64
+	Attempt          int
+	FinishedAttempts int
+	Uncertain        bool
 }
 
 func (j Job) Starts() bool { return j.NodeID == "" }
 
 func (j Job) IdempotencyKey() string { return kernel.IdempotencyKey(j.RunID, j.NodeID) }
+
+func (j Job) ClaimsWithoutResult() int64 { return j.LeaseToken - int64(j.FinishedAttempts) }
+
+type outcome string
+
+const (
+	outcomeCompleted outcome = "completed"
+	outcomeFailed    outcome = "failed"
+	outcomeRetry     outcome = "retry"
+)
 
 type Run struct {
 	WorkspaceID string

@@ -33,6 +33,7 @@ func registry(notify nodes.Executor) *nodes.Registry {
 	r.RegisterCompute(condition.Spec, condition.Predicate{})
 	r.RegisterEnd(end.Spec)
 	r.RegisterEffect(notifySpec, notify)
+	r.RegisterEffect(notifyOnceSpec, notify)
 	return r
 }
 
