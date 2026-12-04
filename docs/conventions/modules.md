@@ -66,9 +66,11 @@ identity: fora do grafo (ADR 0010)
 - **Um schema por módulo.** O pool do módulo já abre com `search_path` no próprio schema, então SQL sem prefixo cai no lugar certo.
 - **Nunca** faça query, join ou foreign key em tabela de outro schema. Referência a outro módulo é um ID simples. Dado de outro módulo chega pela facade dele ou no payload de um evento.
 - **Migrations:** `task db:new MODULE=engine NAME=create_runs`. A tabela de versão do goose fica no schema do módulo (`engine.goose_db_version`), então cada módulo versiona sozinho.
+- **sqlc:** cada módulo com SQL tem uma entrada no `sqlc.yaml` da raiz, com as `migrations/` como schema, as `queries/` como entrada e o código gerado em `internal/store`. `task db:generate` gera; o `task lint` roda `sqlc diff`, então código gerado desatualizado quebra o CI. `uuid` vira `string` e `timestamptz` vira `time.Time`, para que tipos do `pgtype` não vazem do repositório.
 - **Transações** pertencem ao service. Repositórios aceitam um executor (`pgx.Tx` ou o pool) para participar dela. Uma transação nunca cruza módulos: cada um tem o próprio pool.
 - **Pool:** `DB_MAX_CONNS_PER_MODULE` por módulo. A soma de todos os módulos e processos precisa caber no limite do Postgres.
 - **`search_path` é parâmetro de conexão**, então não funciona atrás de um PgBouncer em modo transação. Se um pooler entrar, o caminho é modo sessão ou SQL com o schema explícito.
+- **Teste de integração** usa `databasetest.Schema(t, <m>.Migrations())`, que migra um schema descartável com nome aleatório e o apaga no fim. O `go test ./...` roda pacotes em paralelo, e um schema por teste evita que dois pacotes disputem as mesmas tabelas. Sem `DATABASE_URL`, o teste é pulado.
 - **Migração concorrente é segura.** O `database.Migrate` segura um advisory lock por schema durante a criação do schema e o goose, então duas réplicas rodando `migrate` ao mesmo tempo se enfileiram. Por isso o pool de migração precisa de 2 conexões: uma segura o lock.
 
 ## Workspace e quem está chamando
@@ -94,6 +96,7 @@ Todo `internal/modules/nodes/**` segue as regras de pureza do kernel (depguard `
 - [ ] Tabelas com `workspace_id` quando o dado pertence a um workspace
 - [ ] `Schema` com o nome do módulo; pool aberto no `internal/app/app.go` e checado no `/readyz`
 - [ ] Migrations registradas em `internal/app/migrate.go`
+- [ ] Entrada no `sqlc.yaml` quando o módulo tiver queries
 - [ ] Regra no `depguard` dizendo o que o módulo **não** pode importar, e uma sonda em `scripts/verify-boundaries.sh`
 - [ ] Linha nova no diagrama de dependências deste arquivo e do `02-architecture.md`
 - [ ] `task check` verde

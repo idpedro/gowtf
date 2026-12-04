@@ -27,18 +27,18 @@ type Edge struct {
 }
 
 type Compiled struct {
-	Trigger CompiledNode
-	Start   string
-	Nodes   []CompiledNode
-	Edges   []Edge
+	Trigger CompiledNode   `json:"trigger"`
+	Start   string         `json:"start"`
+	Nodes   []CompiledNode `json:"nodes"`
+	Edges   []Edge         `json:"edges"`
 }
 
 type CompiledNode struct {
-	ID     string
-	Type   string
-	Kind   nodes.Kind
-	Config json.RawMessage
-	Parsed any
+	ID     string          `json:"id"`
+	Type   string          `json:"type"`
+	Kind   nodes.Kind      `json:"kind"`
+	Config json.RawMessage `json:"config,omitempty"`
+	Parsed any             `json:"-"`
 }
 
 type Problem struct {

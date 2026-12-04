@@ -14,7 +14,7 @@
 
 ```
 workflows            → o documento editável (rascunho)
-workflow_versions    → snapshot imutável e compilado do grafo, criado na publicação
+workflows.versions   → snapshot imutável e compilado do grafo, criado na publicação
 runs                 → uma execução, presa a uma versão
 step_executions      → um registro por passo: entrada, saída, erro, tentativa
 ```

@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 
 LINT=(go tool -modfile=tools/go.mod golangci-lint run)
 probes=()
-cleanup() { rm -f "${probes[@]}"; }
+cleanup() { rm -f "${probes[@]}"; rm -rf internal/modules/zzprobe; }
 trap cleanup EXIT
 
 failed=0
@@ -63,10 +63,12 @@ probe $f "package workflows
 import _ \"$M/modules/engine\""
 expect "workflows does not know the engine" $f "depguard" "${LINT[@]}" ./internal/modules/workflows/...
 
-f=internal/modules/nodes/zz_probe.go
-probe $f "package nodes
+# A package the app does not import, so the probe meets depguard instead of an import cycle.
+mkdir -p internal/modules/zzprobe
+f=internal/modules/zzprobe/zz_probe.go
+probe $f "package zzprobe
 import _ \"$M/app\""
-expect "modules do not reach the composition root" $f "depguard" "${LINT[@]}" ./internal/modules/nodes/...
+expect "modules do not reach the composition root" $f "depguard" "${LINT[@]}" ./internal/modules/zzprobe/...
 
 f=internal/platform/logx/zz_probe.go
 probe $f "package logx

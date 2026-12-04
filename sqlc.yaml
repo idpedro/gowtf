@@ -1,0 +1,15 @@
+version: "2"
+sql:
+  - engine: postgresql
+    schema: internal/modules/workflows/migrations
+    queries: internal/modules/workflows/queries
+    gen:
+      go:
+        package: store
+        out: internal/modules/workflows/internal/store
+        sql_package: pgx/v5
+        overrides:
+          - db_type: uuid
+            go_type: string
+          - db_type: timestamptz
+            go_type: time.Time

@@ -51,6 +51,8 @@ func wire(ctx context.Context, cfg config.Config, log *slog.Logger) (_ *modules,
 		return p, nil
 	}
 
+	registry := nodeRegistry()
+
 	identityDB, err := pool(identity.Schema)
 	if err != nil {
 		return nil, err
@@ -67,7 +69,7 @@ func wire(ctx context.Context, cfg config.Config, log *slog.Logger) (_ *modules,
 	if err != nil {
 		return nil, err
 	}
-	m.workflows = workflows.New(workflows.Deps{DB: workflowsDB, Logger: logx.ForModule(log, workflows.Schema)})
+	m.workflows = workflows.New(workflows.Deps{DB: workflowsDB, Logger: logx.ForModule(log, workflows.Schema), Nodes: registry})
 
 	engineDB, err := pool(engine.Schema)
 	if err != nil {
