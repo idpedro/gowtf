@@ -1,0 +1,69 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18.7-alpine
+        env:
+          POSTGRES_USER: gowtf
+          POSTGRES_PASSWORD: gowtf
+          POSTGRES_DB: gowtf
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U gowtf -d gowtf"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+    env:
+      DATABASE_URL: postgres://gowtf:gowtf@127.0.0.1:5432/gowtf?sslmode=disable
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            tools/go.sum
+      - name: Lint (vet, golangci-lint, module boundaries)
+        run: go tool -modfile=tools/go.mod task lint
+      - name: Test (race, real Postgres)
+        run: go tool -modfile=tools/go.mod task test
+      - name: Prove the architecture rules reject violations
+        run: go tool -modfile=tools/go.mod task arch:verify
+      - name: Migrate
+        run: go run ./cmd/gowtf migrate
+      - name: Build
+        run: go tool -modfile=tools/go.mod task build
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+      - run: pnpm build
