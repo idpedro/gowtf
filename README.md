@@ -17,7 +17,7 @@ O mesmo schema alimenta a validação na entrada, o autocomplete no editor e a c
 
 ## Status
 
-**M0 · Fundação** concluído: layout do monólito modular, fronteiras verificadas no CI, Postgres com um schema por módulo e o admin conversando com a API. **M1 · Núcleo puro** concluído: `Kernel.Advance` decide o próximo passo sem banco, rede nem relógio, com predicados registrados para as condições. Próximo: **M2**, registro de nós e compilação. Plano completo em [08 · Milestones](docs/08-milestones.md).
+**M0 · Fundação** concluído: layout do monólito modular, fronteiras verificadas no CI, Postgres com um schema por módulo e o admin conversando com a API. **M1 · Núcleo puro** concluído: `Kernel.Advance` decide o próximo passo sem banco, rede nem relógio, com predicados registrados para as condições. **M2 · Registro de nós e compilação** concluído: tipos de nó como plug-ins (`trigger`, `condition` com AST, `end`) e um compilador que valida o grafo e aponta o nó de cada erro. Próximo: **M3**, persistência, fila e workers. Plano completo em [08 · Milestones](docs/08-milestones.md).
 
 ## Rodar
 
