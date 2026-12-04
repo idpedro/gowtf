@@ -20,6 +20,7 @@ type Config struct {
 	DBMaxConnsPerModule int32         `env:"DB_MAX_CONNS_PER_MODULE"  envDefault:"4"`
 	ShutdownTimeout     time.Duration `env:"SHUTDOWN_TIMEOUT"         envDefault:"25s"`
 	WorkerConcurrency   int           `env:"WORKER_CONCURRENCY"       envDefault:"4"`
+	WorkerBatchSize     int           `env:"WORKER_BATCH_SIZE"        envDefault:"10"`
 }
 
 type LogFormat string
@@ -56,6 +57,9 @@ func (c Config) validate() error {
 	}
 	if c.WorkerConcurrency <= 0 {
 		errs = append(errs, errors.New("WORKER_CONCURRENCY must be positive"))
+	}
+	if c.WorkerBatchSize <= 0 {
+		errs = append(errs, errors.New("WORKER_BATCH_SIZE must be positive"))
 	}
 	if c.ShutdownTimeout <= 0 {
 		errs = append(errs, errors.New("SHUTDOWN_TIMEOUT must be positive"))

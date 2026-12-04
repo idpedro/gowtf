@@ -31,8 +31,8 @@ func (r RunState) Terminal() bool {
 	return r.Status == RunCompleted || r.Status == RunFailed
 }
 
-func (r RunState) awaits(in StepResult) bool {
-	return r.Status == RunRunning && in.NodeID != "" && in.NodeID == r.Current
+func (r RunState) Awaits(nodeID string) bool {
+	return r.Status == RunRunning && nodeID != "" && nodeID == r.Current
 }
 
 func (r RunState) start(now time.Time) RunState {
@@ -71,4 +71,12 @@ func (r RunState) fail(now time.Time, reason string) (RunState, []Command) {
 
 func (r RunState) failf(now time.Time, format string, args ...any) (RunState, []Command) {
 	return r.fail(now, fmt.Sprintf(format, args...))
+}
+
+func (r RunState) Abort(now time.Time, reason string) RunState {
+	if r.Terminal() {
+		return r
+	}
+	r, _ = r.fail(now, reason)
+	return r
 }

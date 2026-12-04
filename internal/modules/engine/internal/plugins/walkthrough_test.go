@@ -1,6 +1,7 @@
 package plugins_test
 
 import (
+	"context"
 	_ "embed"
 	"encoding/json"
 	"maps"
@@ -18,10 +19,34 @@ import (
 //go:embed testdata/order_fulfillment.json
 var orderFulfillment []byte
 
+type recipient struct {
+	To string `json:"to"`
+}
+
+type stubEffect struct{}
+
+func (stubEffect) Execute(context.Context, any, map[string]any) (map[string]any, error) {
+	return nil, nil
+}
+
+func effectSpec(typ string) nodes.Spec {
+	return nodes.Spec{
+		Type: typ,
+		Kind: nodes.KindEffect,
+		ParseConfig: func(raw json.RawMessage) (any, error) {
+			var r recipient
+			err := json.Unmarshal(raw, &r)
+			return r, err
+		},
+	}
+}
+
 func registry() *nodes.Registry {
 	r := nodes.NewRegistry()
 	r.Register(condition.Spec, condition.Predicate{})
 	r.Register(end.Spec, nil)
+	r.Register(effectSpec("http"), stubEffect{})
+	r.Register(effectSpec("send_mail"), stubEffect{})
 	return r
 }
 

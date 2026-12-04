@@ -6,7 +6,7 @@ func (k Kernel) Advance(g Graph, run RunState, in StepResult, now time.Time) (Ru
 	switch {
 	case run.Status == RunPending:
 		return k.walk(g, run.start(now), g.Start, now)
-	case !run.awaits(in):
+	case !run.Awaits(in.NodeID):
 		return run, nil
 	}
 

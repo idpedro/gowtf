@@ -9,12 +9,13 @@ import (
 	"github.com/idpedro/gowtf/internal/modules/engine/internal/plugins"
 )
 
-func TestPrepareParsesComputeNodesOnce(t *testing.T) {
+func TestPrepareParsesComputeAndEffectConfigOnce(t *testing.T) {
 	raw := kernel.Graph{
 		Start: "c",
 		Nodes: []kernel.Node{
 			{ID: "c", Type: "condition", Kind: kernel.KindCompute, Config: json.RawMessage(`{"path":"trigger","op":"exists"}`)},
-			{ID: "mail", Type: "send_mail", Kind: kernel.KindEffect, Config: json.RawMessage(`{"template":"x"}`)},
+			{ID: "mail", Type: "send_mail", Kind: kernel.KindEffect, Config: json.RawMessage(`{"to":"ops"}`)},
+			{ID: "done", Type: "end", Kind: kernel.KindEnd},
 		},
 	}
 
@@ -25,8 +26,14 @@ func TestPrepareParsesComputeNodesOnce(t *testing.T) {
 	if g.Nodes[0].Parsed == nil {
 		t.Error("compute node config was not parsed")
 	}
-	if g.Nodes[1].Parsed != nil {
-		t.Error("effect config should stay raw for the executor")
+	if g.Nodes[1].Parsed != (recipient{To: "ops"}) {
+		t.Errorf("effect config parsed = %#v, want the executor's config", g.Nodes[1].Parsed)
+	}
+	if string(g.Nodes[1].Config) != `{"to":"ops"}` {
+		t.Errorf("effect raw config = %s, want it kept", g.Nodes[1].Config)
+	}
+	if g.Nodes[2].Parsed != nil {
+		t.Error("end node has nothing to parse")
 	}
 	if raw.Nodes[0].Parsed != nil {
 		t.Error("prepare changed the input graph")

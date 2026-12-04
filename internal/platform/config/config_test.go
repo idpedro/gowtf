@@ -22,6 +22,7 @@ func TestLoadDefaults(t *testing.T) {
 		DBMaxConnsPerModule: 4,
 		ShutdownTimeout:     25 * time.Second,
 		WorkerConcurrency:   4,
+		WorkerBatchSize:     10,
 	}
 	if cfg != want {
 		t.Errorf("got %+v, want %+v", cfg, want)
@@ -33,9 +34,10 @@ func TestLoadReportsEveryMalformedVariable(t *testing.T) {
 		"LOG_LEVEL":          "loud",
 		"LOG_FORMAT":         "xml",
 		"WORKER_CONCURRENCY": "many",
+		"WORKER_BATCH_SIZE":  "lots",
 		"SHUTDOWN_TIMEOUT":   "soon",
 	})
-	assertMentions(t, err, "DATABASE_URL", "LOG_LEVEL", "LOG_FORMAT", "WORKER_CONCURRENCY", "SHUTDOWN_TIMEOUT")
+	assertMentions(t, err, "DATABASE_URL", "LOG_LEVEL", "LOG_FORMAT", "WORKER_CONCURRENCY", "WORKER_BATCH_SIZE", "SHUTDOWN_TIMEOUT")
 }
 
 func TestLoadReportsEveryOutOfRangeValue(t *testing.T) {
@@ -43,9 +45,10 @@ func TestLoadReportsEveryOutOfRangeValue(t *testing.T) {
 		"DATABASE_URL":            "postgres://x",
 		"DB_MAX_CONNS_PER_MODULE": "0",
 		"WORKER_CONCURRENCY":      "-1",
+		"WORKER_BATCH_SIZE":       "0",
 		"SHUTDOWN_TIMEOUT":        "-1s",
 	})
-	assertMentions(t, err, "DB_MAX_CONNS_PER_MODULE", "WORKER_CONCURRENCY", "SHUTDOWN_TIMEOUT")
+	assertMentions(t, err, "DB_MAX_CONNS_PER_MODULE", "WORKER_CONCURRENCY", "WORKER_BATCH_SIZE", "SHUTDOWN_TIMEOUT")
 }
 
 func assertMentions(t *testing.T, err error, keys ...string) {

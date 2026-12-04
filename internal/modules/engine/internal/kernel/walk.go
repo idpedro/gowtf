@@ -7,7 +7,7 @@ import (
 
 func (k Kernel) walk(g Graph, run RunState, id string, now time.Time) (RunState, []Command) {
 	for range len(g.Nodes) + 1 {
-		n, ok := g.node(id)
+		n, ok := g.Node(id)
 		if !ok {
 			return run.failf(now, "node %q not found", id)
 		}

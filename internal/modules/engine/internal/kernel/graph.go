@@ -38,7 +38,7 @@ type Edge struct {
 	Branch Branch `json:"branch,omitempty"`
 }
 
-func (g Graph) node(id string) (Node, bool) {
+func (g Graph) Node(id string) (Node, bool) {
 	for _, n := range g.Nodes {
 		if n.ID == id {
 			return n, true

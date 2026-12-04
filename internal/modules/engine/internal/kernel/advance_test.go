@@ -306,3 +306,22 @@ func TestNewCopiesTheRegistry(t *testing.T) {
 		t.Errorf("registry changed after New: failure = %q", run.Failure)
 	}
 }
+
+func TestAbortFailsARunThatHasNotFinished(t *testing.T) {
+	tests := []struct {
+		name string
+		run  kernel.RunState
+		want kernel.RunState
+	}{
+		{"pending", pending(), kernel.RunState{ID: "r1", Status: kernel.RunFailed, Failure: "no graph", FinishedAt: t0}},
+		{"running", waitingOn("a"), kernel.RunState{ID: "r1", Status: kernel.RunFailed, Failure: "no graph", StartedAt: t0, FinishedAt: t0, Steps: map[string]kernel.StepResult{}}},
+		{"completed", kernel.RunState{ID: "r1", Status: kernel.RunCompleted, FinishedAt: t0}, kernel.RunState{ID: "r1", Status: kernel.RunCompleted, FinishedAt: t0}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.run.Abort(t0, "no graph"); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("got %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}

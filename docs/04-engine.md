@@ -14,7 +14,7 @@
 
 ```
 workflows            → o documento editável (rascunho)
-workflow_versions    → snapshot imutável e compilado do grafo, criado na publicação
+workflows.versions   → snapshot imutável e compilado do grafo, criado na publicação
 runs                 → uma execução, presa a uma versão
 step_executions      → um registro por passo: entrada, saída, erro, tentativa
 ```
@@ -72,7 +72,7 @@ run, cmds := k.Advance(g, run, in, now)
 - **`effect`:** devolve `RunAction` com `Type` e `Config`. Quem executa é o shell, não o kernel.
 - **`end`:** devolve `Complete`.
 - **Inversão de controle:** o kernel declara a interface e recebe as implementações no `New`. O kernel não importa nenhum módulo, e o `nodes` é folha: quem liga os dois é o `engine/internal/plugins`, que embrulha os `nodes.Predicate` do registro na interface do kernel e converte o `RunState` na visão `nodes.Run` (gatilho + status e saída de cada passo).
-- **A config é decodificada uma vez por grafo, não a cada checagem.** `Node.Config` continua cru (é o que vai no `RunAction` para o executor do efeito); `Node.Parsed` guarda a config dos nós compute já decodificada pelo `ParseConfig` da `Spec`. O `plugins.Prepare` preenche o `Parsed` quando o engine carrega uma versão; o compilador já chamou o mesmo `ParseConfig` na publicação, então o erro aparece lá, não aqui. `Parsed` não vai para o JSON porque é um valor Go qualquer: a versão guardada no banco tem a config crua, e o `Prepare` roda de novo a cada carga (e a versão é imutável, então o resultado é cacheável).
+- **A config é decodificada uma vez por grafo, não a cada checagem.** `Node.Config` continua cru (é o que vai no `RunAction` para o executor do efeito); `Node.Parsed` guarda a config dos nós compute e effect já decodificada pelo `ParseConfig` da `Spec`: o predicado a recebe no `Check`, o executor no `Execute`. O `plugins.Prepare` preenche o `Parsed` quando o engine carrega uma versão; o compilador já chamou o mesmo `ParseConfig` na publicação, então o erro aparece lá, não aqui. `Parsed` não vai para o JSON porque é um valor Go qualquer: a versão guardada no banco tem a config crua, e o `Prepare` roda de novo a cada carga (e a versão é imutável, então o resultado é cacheável).
 - **A assinatura do ADR 0003 continua**, como método de um `Kernel` montado com as dependências: o ADR decide sobre pureza, não sobre função solta.
 - **A pureza dos plug-ins também é verificada.** O depguard e o forbidigo cobrem `internal/modules/nodes/**` com as mesmas regras do kernel, porque os nós compute rodam dentro do `Advance`. Um nó effect (M4) entra como exceção explícita na regra `compute-nodes`; esquecer a exceção quebra o lint, em vez de deixar um nó compute ler o relógio sem ninguém perceber.
 - O `Kind` está no grafo porque o `Graph` do kernel é a versão **compilada**: o compilador preenche o `Kind` a partir da `Spec` registrada.
@@ -127,7 +127,7 @@ type StepResult struct {
 
 ```sql
 engine.runs            (id, workspace_id, workflow_version_id, status, current_node, failure, trigger_event jsonb, created_at, started_at, finished_at)
-engine.step_executions (run_id, node_id, status, branch, output jsonb, error jsonb, started_at, finished_at)
+engine.step_executions (workspace_id, run_id, node_id, status, branch, output jsonb, error jsonb, started_at, finished_at)
 engine.jobs            (id, workspace_id, run_id, node_id, status, run_at, lease_token, locked_until)
 engine.join_state      (run_id, node_id, arrived, expected)   -- M5, com os ramos paralelos
 ```
@@ -157,6 +157,10 @@ type Job struct {
 ```
 
 - O primeiro job de uma execução é o de início: quem dispara a execução grava a run `pending` e esse job na mesma transação, e é o worker que chama o `Advance`. Toda a lógica roda nos workers; quem dispara só insere.
+- O job de início é o único sem `node_id`. O worker carrega a run e a versão, chama o `Advance` com um resultado vazio e grava o que ele devolveu.
+- **A versão vem do `workflows`** pela facade, filtrada pelo workspace do job, e vira `kernel.Graph` com o `plugins.Prepare`. Como a versão é imutável, o grafo preparado fica em cache no worker, sem invalidação.
+- **Versão que não roda falha a execução.** Se a versão não existe no workspace ou o `Prepare` recusa a config, o worker falha a run com o motivo (`RunState.Abort`) em vez de deixar o job voltar à fila para sempre. Erro de infraestrutura (banco fora) não falha a run: o job fica com o lease até vencer e outro claim tenta de novo.
+- **Um passo por nó:** `step_executions` tem chave `(run_id, node_id)`. O commit grava só os passos que o `Advance` acrescentou ao estado carregado.
 
 ### Ciclo de um passo
 
@@ -231,7 +235,10 @@ func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelFunc, job C
 			return
 		case <-ticker.C:
 			ok, err := w.store.ExtendLease(ctx, job.ID, job.LeaseToken, w.leaseDuration)
-			if err != nil || !ok {
+			if err != nil {
+				continue // erro do banco não prova que o lease acabou: tenta de novo no próximo tique
+			}
+			if !ok {
 				cancel() // perdeu o lease: interrompe o nó
 				return
 			}
@@ -246,6 +253,9 @@ UPDATE engine.jobs SET locked_until = now() + $3
 WHERE id = $1 AND lease_token = $2 AND status = 'running';
 ```
 
+- **Só o `!ok` cancela o nó.** Um erro do banco no heartbeat não diz que outro worker assumiu; com três tiques por lease, sobram duas chances antes do prazo vencer. Se vencer e ninguém pegar o job, o próximo heartbeat bem-sucedido renova normalmente, porque o token ainda é o dele.
+- **Job de effect que a run não espera não executa.** Antes de chamar o executor, o worker confere se a run está parada naquele nó (`RunState.Awaits`). Um job repetido ou atrasado só é marcado `done`, sem efeito duplicado.
+- **O `input` do `Execute` vai vazio** até as expressões `{{ }}` existirem; o executor trabalha só com a config.
 - O heartbeat usa o `pgxpool.Pool`, que é seguro para várias goroutines.
 - O prazo é calculado com o **relógio do banco** (`now()`), nunca com o do worker. Relógios de máquinas divergem.
 - A maioria dos passos termina antes do primeiro heartbeat. O custo só aparece nos passos longos, e é pequeno.
@@ -477,6 +487,9 @@ func (w *Worker) Run(sigCtx context.Context) error {
 ```
 
 - Uma goroutine só faz o claim e entrega cada job a uma vaga livre. Nenhum job pego fica parado esperando: todos começam na hora, com heartbeat.
+- **O claim roda com o `procCtx`, e o sinal é conferido depois.** Se o sinal cancelasse a query no meio, o `UPDATE` poderia ser confirmado sem as linhas chegarem ao worker, e esses jobs ficariam presos até o lease vencer. Assim, todo job pego chega ao worker: ou começa, ou é devolvido.
+- **Qualquer falha depois da parada forçada devolve o job**, não só o nó interrompido: um commit cancelado no meio também libera o lease, com o contexto de limpeza.
+- O prazo de graça do worker é o `SHUTDOWN_TIMEOUT`, o mesmo da API (25s por padrão).
 - Se o `Claim` voltar com jobs depois que o sinal chegou (a corrida entre o claim e o SIGTERM), eles são liberados na hora em vez de começar.
 
 Na parada forçada, o `handle` libera o lease com um contexto que não foi cancelado:

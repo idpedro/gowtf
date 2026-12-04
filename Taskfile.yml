@@ -60,6 +60,10 @@ tasks:
       - "{{.TOOL}} goose -dir internal/modules/{{.MODULE}}/migrations create {{.NAME}} sql"
       - "{{.TOOL}} goose -dir internal/modules/{{.MODULE}}/migrations fix"
 
+  db:generate:
+    desc: Generate the sqlc code of every module from its migrations and queries
+    cmds: ["{{.TOOL}} sqlc generate"]
+
   build:
     desc: Build the binary into bin/
     cmds: [go build -o bin/gowtf ./cmd/gowtf]
@@ -73,6 +77,7 @@ tasks:
     cmds:
       - go vet ./...
       - "{{.TOOL}} golangci-lint run ./..."
+      - "{{.TOOL}} sqlc diff"
 
   test:
     desc: Tests with the race detector (database tests need infra:up)
