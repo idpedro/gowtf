@@ -1,0 +1,99 @@
+version: "3"
+
+dotenv: [".env"]
+
+vars:
+  TOOL: go tool -modfile=tools/go.mod
+
+tasks:
+  default:
+    cmds: [task --list]
+    silent: true
+
+  setup:
+    desc: Copy .env, install the admin's dependencies
+    cmds:
+      - cp -n .env.example .env || true
+      - pnpm --dir web install
+
+  infra:up:
+    desc: Start Postgres and Mailpit and wait until they are healthy
+    cmds: [docker compose up -d --wait]
+
+  infra:down:
+    desc: Stop local infra (add -- -v to drop the database)
+    cmds: ["docker compose down {{.CLI_ARGS}}"]
+
+  migrate:
+    desc: Apply every module's migrations
+    cmds: [go run ./cmd/gowtf migrate]
+
+  api:
+    desc: Run the HTTP API
+    cmds: [go run ./cmd/gowtf api]
+
+  worker:
+    desc: Run the engine workers
+    cmds: [go run ./cmd/gowtf worker]
+
+  web:
+    desc: Run the admin (TanStack Start) with /api proxied to the Go API
+    dir: web
+    cmds: [pnpm dev]
+
+  dev:
+    desc: Infra, migrations, then API, worker and admin together
+    deps: [infra:up]
+    cmds:
+      - task: migrate
+      - task: dev:run
+
+  dev:run:
+    internal: true
+    deps: [api, worker, web]
+
+  db:new:
+    desc: "New migration in a module: task db:new MODULE=events NAME=create_event_types"
+    requires:
+      vars: [MODULE, NAME]
+    cmds:
+      - "{{.TOOL}} goose -dir internal/modules/{{.MODULE}}/migrations create {{.NAME}} sql"
+      - "{{.TOOL}} goose -dir internal/modules/{{.MODULE}}/migrations fix"
+
+  build:
+    desc: Build the binary into bin/
+    cmds: [go build -o bin/gowtf ./cmd/gowtf]
+
+  fmt:
+    desc: Format Go code
+    cmds: ["{{.TOOL}} golangci-lint fmt ./..."]
+
+  lint:
+    desc: go vet + golangci-lint (includes the module boundary rules)
+    cmds:
+      - go vet ./...
+      - "{{.TOOL}} golangci-lint run ./..."
+
+  test:
+    desc: Tests with the race detector (database tests need infra:up)
+    cmds: [go test -race -count=1 ./...]
+
+  arch:verify:
+    desc: Prove each architecture rule rejects a violation
+    cmds: [./scripts/verify-boundaries.sh]
+
+  web:check:
+    desc: Typecheck, lint and build the admin
+    dir: web
+    cmds:
+      - pnpm check
+      - pnpm build
+
+  check:
+    desc: Everything CI runs
+    cmds:
+      - task: lint
+      - task: test
+      - task: arch:verify
+      - task: build
+      - task: web:check
