@@ -47,6 +47,8 @@ No board e nas issues, sempre o nome descritivo junto do nome da música.
 
 **Pronto quando:** dado um JSON de grafo e um payload fictício, um teste percorre a execução inteira só chamando `Advance`, sem banco.
 
+**Status:** concluído em 2026-12-04. O kernel virou um microkernel: conhece só o `Kind` dos nós e recebe as condições como `Predicate` registrados ([04 · Engine](04-engine.md#o-kernel-como-microkernel-m1)).
+
 **Por que primeiro:** é onde se aprende Go num terreno controlado, sem infraestrutura.
 
 ---
@@ -57,6 +59,12 @@ No board e nas issues, sempre o nome descritivo junto do nome da música.
 - Registro em tempo de compilação, `Spec` + `Executor`.
 - Nós `condition` (AST), `set`, `end`.
 - Compilador: validação do grafo (DAG, um gatilho, nós alcançáveis, ramos ligados) e parse das configs.
+
+**Herdado do M1**
+- A condição sai de `engine/internal/kernel/condition` para o módulo `nodes`, e o engine liga o registro de nós ao `kernel.Predicate`.
+- A config de cada nó é decodificada uma vez, no `ParseConfig` da publicação; hoje a condição faz `json.Unmarshal` a cada checagem.
+- A regra de pureza do lint (forbidigo, depguard) passa a cobrir os pacotes dos nós puros, não só `kernel/`.
+- O compilador preenche o `Kind` de cada nó a partir da `Spec`.
 
 **Pronto quando:** um grafo inválido falha na compilação com erros apontando o nó.
 
