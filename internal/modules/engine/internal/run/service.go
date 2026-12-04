@@ -54,6 +54,10 @@ func (s *Store) ExtendLease(ctx context.Context, job Job, lease time.Duration) (
 	return s.repo.extendLease(ctx, s.db, job, lease)
 }
 
+func (s *Store) Release(ctx context.Context, job Job) (bool, error) {
+	return s.repo.release(ctx, s.db, job)
+}
+
 func (s *Store) Load(ctx context.Context, workspaceID, runID string) (Run, error) {
 	return s.repo.get(ctx, s.db, workspaceID, runID)
 }

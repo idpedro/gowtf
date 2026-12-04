@@ -159,6 +159,14 @@ func (repository) extendLease(ctx context.Context, db store.DBTX, j Job, lease t
 	return n == 1, nil
 }
 
+func (repository) release(ctx context.Context, db store.DBTX, j Job) (bool, error) {
+	n, err := store.New(db).ReleaseJob(ctx, store.ReleaseJobParams{ID: j.ID, LeaseToken: j.LeaseToken})
+	if err != nil {
+		return false, fmt.Errorf("release job %s: %w", j.ID, err)
+	}
+	return n == 1, nil
+}
+
 func ref(s string) *string {
 	if s == "" {
 		return nil

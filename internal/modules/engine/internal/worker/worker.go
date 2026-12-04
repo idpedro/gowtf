@@ -21,14 +21,25 @@ type Options struct {
 	BatchSize    int
 	Lease        time.Duration
 	PollInterval time.Duration
+	Grace        time.Duration
 }
 
 func DefaultOptions() Options {
-	return Options{Concurrency: 4, BatchSize: 10, Lease: 30 * time.Second, PollInterval: time.Second}
+	return Options{Concurrency: 4, BatchSize: 10, Lease: 30 * time.Second, PollInterval: time.Second, Grace: 25 * time.Second}
+}
+
+const releaseTimeout = 5 * time.Second
+
+type queue interface {
+	Claim(ctx context.Context, limit int, lease time.Duration) ([]run.Job, error)
+	ExtendLease(ctx context.Context, job run.Job, lease time.Duration) (bool, error)
+	Release(ctx context.Context, job run.Job) (bool, error)
+	Load(ctx context.Context, workspaceID, runID string) (run.Run, error)
+	Commit(ctx context.Context, job run.Job, before, after kernel.RunState, cmds []kernel.Command) error
 }
 
 type Worker struct {
-	store    *run.Store
+	store    queue
 	graphs   *graphs
 	kernel   kernel.Kernel
 	registry *nodes.Registry
@@ -37,7 +48,7 @@ type Worker struct {
 	now      func() time.Time
 }
 
-func New(store *run.Store, v versions, registry *nodes.Registry, log *slog.Logger, opts Options) *Worker {
+func New(store queue, v versions, registry *nodes.Registry, log *slog.Logger, opts Options) *Worker {
 	return &Worker{
 		store:    store,
 		graphs:   newGraphs(v, registry),
@@ -49,20 +60,28 @@ func New(store *run.Store, v versions, registry *nodes.Registry, log *slog.Logge
 	}
 }
 
-func (w *Worker) Run(ctx context.Context) error {
+func (w *Worker) Run(sigCtx context.Context) error {
+	procCtx, hardStop := context.WithCancel(context.WithoutCancel(sigCtx))
+	defer hardStop()
+
 	slots := make(chan struct{}, w.opts.Concurrency)
 	freed := make(chan struct{}, 1)
 	var wg sync.WaitGroup
-	defer wg.Wait()
 
 	ticker := time.NewTicker(w.opts.PollInterval)
 	defer ticker.Stop()
 
-	for ctx.Err() == nil {
+	for sigCtx.Err() == nil {
 		limit := min(w.opts.BatchSize, cap(slots)-len(slots))
-		jobs, err := w.store.Claim(ctx, limit, w.opts.Lease)
-		if err != nil && ctx.Err() == nil {
-			w.log.ErrorContext(ctx, "claim jobs", slog.Any("error", err))
+		jobs, err := w.store.Claim(procCtx, limit, w.opts.Lease)
+		if err != nil {
+			w.log.ErrorContext(sigCtx, "claim jobs", slog.Any("error", err))
+		}
+		if sigCtx.Err() != nil {
+			for _, job := range jobs {
+				w.release(procCtx, job)
+			}
+			break
 		}
 		for _, job := range jobs {
 			slots <- struct{}{}
@@ -74,44 +93,89 @@ func (w *Worker) Run(ctx context.Context) error {
 					default:
 					}
 				}()
-				w.handle(ctx, job)
+				w.handle(procCtx, job)
 			})
 		}
 		if limit > 0 && len(jobs) == limit {
 			continue
 		}
 		select {
-		case <-ctx.Done():
+		case <-sigCtx.Done():
 		case <-ticker.C:
 		case <-freed:
 		}
 	}
+
+	w.drain(&wg, hardStop)
 	return nil
+}
+
+func (w *Worker) drain(wg *sync.WaitGroup, hardStop context.CancelFunc) {
+	drained := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(drained)
+	}()
+
+	w.log.Info("shutdown: draining in-flight jobs", slog.Duration("grace", w.opts.Grace))
+	timer := time.NewTimer(w.opts.Grace)
+	defer timer.Stop()
+	select {
+	case <-drained:
+		w.log.Info("shutdown: all jobs finished")
+	case <-timer.C:
+		w.log.Warn("shutdown: grace period expired, interrupting jobs")
+		hardStop()
+		<-drained
+	}
 }
 
 func (w *Worker) handle(ctx context.Context, job run.Job) {
 	log := w.log.With(slog.String("job", job.ID), slog.String("run", job.RunID))
-	r, err := w.store.Load(ctx, job.WorkspaceID, job.RunID)
-	if err != nil {
-		log.ErrorContext(ctx, "load run", slog.Any("error", err))
-		return
-	}
-	after, cmds, err := w.advance(ctx, job, r)
-	if err != nil {
-		w.logFailure(ctx, log, "advance run", err)
-		return
-	}
-	if err := w.store.Commit(ctx, job, r.State, after, cmds); err != nil {
-		w.logFailure(ctx, log, "commit step", err)
+	err := w.process(ctx, job)
+	switch {
+	case err == nil:
+	case ctx.Err() != nil:
+		w.release(ctx, job)
+	default:
+		w.logFailure(ctx, log, err)
 	}
 }
 
-func (w *Worker) logFailure(ctx context.Context, log *slog.Logger, msg string, err error) {
+func (w *Worker) process(ctx context.Context, job run.Job) error {
+	r, err := w.store.Load(ctx, job.WorkspaceID, job.RunID)
+	if err != nil {
+		return fmt.Errorf("load run: %w", err)
+	}
+	after, cmds, err := w.advance(ctx, job, r)
+	if err != nil {
+		return fmt.Errorf("advance run: %w", err)
+	}
+	if err := w.store.Commit(ctx, job, r.State, after, cmds); err != nil {
+		return fmt.Errorf("commit step: %w", err)
+	}
+	return nil
+}
+
+func (w *Worker) release(ctx context.Context, job run.Job) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
+	defer cancel()
+	log := w.log.With(slog.String("job", job.ID), slog.String("run", job.RunID))
+	ok, err := w.store.Release(cleanup, job)
+	switch {
+	case err != nil:
+		log.ErrorContext(cleanup, "release job, it returns to the queue when its lease expires", slog.Any("error", err))
+	case ok:
+		log.InfoContext(cleanup, "job released")
+	}
+}
+
+func (w *Worker) logFailure(ctx context.Context, log *slog.Logger, err error) {
 	if errors.Is(err, run.ErrLeaseLost) {
-		log.WarnContext(ctx, "lease lost, result discarded", slog.String("during", msg))
+		log.WarnContext(ctx, "lease lost, result discarded", slog.Any("error", err))
 		return
 	}
-	log.ErrorContext(ctx, msg, slog.Any("error", err))
+	log.ErrorContext(ctx, "job failed, it returns to the queue when its lease expires", slog.Any("error", err))
 }
 
 func (w *Worker) advance(ctx context.Context, job run.Job, r run.Run) (kernel.RunState, []kernel.Command, error) {

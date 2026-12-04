@@ -57,7 +57,9 @@ func (h harness) runWorkers(t *testing.T) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- h.engine.RunWorkers(ctx, 4, 10) }()
+	go func() {
+		done <- h.engine.RunWorkers(ctx, WorkerOptions{Concurrency: 4, BatchSize: 10, Grace: time.Second})
+	}()
 	t.Cleanup(func() {
 		cancel()
 		if err := <-done; err != nil {

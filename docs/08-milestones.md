@@ -103,6 +103,14 @@ No board e nas issues, sempre o nome descritivo junto do nome da música.
 
 **Pronto quando:** o teste de fencing (dois workers, lease forçado a expirar) passa, e um SIGTERM drena sem perder jobs. Fecha com o ADR 0006 aceito.
 
+**Status:** concluído em 2026-12-04. Planejado e acompanhado em quatro tickets no Linear (projeto gowtf, milestone M3).
+- `workflows.versions` guarda versões imutáveis; a facade tem `Publish` e `Version`, sempre por workspace. O sqlc ficou configurado por módulo, com `sqlc diff` no lint ([Módulos](conventions/modules.md#persistência)).
+- `engine.runs`, `step_executions` e `jobs`; a run começa com o job de início na mesma transação. O worker carrega a versão pela facade, prepara o grafo uma vez e o guarda em cache; versão que não roda falha a run ([04 · Engine](04-engine.md#workers)).
+- Claim de `min(lote, vagas livres)` com `SKIP LOCKED`; commit do passo, do estado da run e do próximo job numa transação, com o `lease_token` no `WHERE`. Effects rodam pelo `nodes.Executor` fora de transação, com heartbeat; o teste com dois workers e o lease vencido prova que o worker pausado recebe `ErrLeaseLost` e não grava nada.
+- Desligamento com os três contextos: o sinal para o claim, os passos terminam dentro do `SHUTDOWN_TIMEOUT`, e no fim do prazo os jobs voltam a `pending` sem contar tentativa. `WORKER_BATCH_SIZE` entrou no `platform/config`.
+
+**Fica para o M4:** a chave de idempotência (`run_id:node_id`) e o `input` chegarem ao `Executor`, que hoje recebe só a config; o `attempt` e o limite pelo `lease_token` contra o job que derruba o worker a cada execução.
+
 **Ler junto:** DDIA, "Transações" e "Os problemas dos sistemas distribuídos".
 
 ---

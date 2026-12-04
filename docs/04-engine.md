@@ -487,6 +487,9 @@ func (w *Worker) Run(sigCtx context.Context) error {
 ```
 
 - Uma goroutine só faz o claim e entrega cada job a uma vaga livre. Nenhum job pego fica parado esperando: todos começam na hora, com heartbeat.
+- **O claim roda com o `procCtx`, e o sinal é conferido depois.** Se o sinal cancelasse a query no meio, o `UPDATE` poderia ser confirmado sem as linhas chegarem ao worker, e esses jobs ficariam presos até o lease vencer. Assim, todo job pego chega ao worker: ou começa, ou é devolvido.
+- **Qualquer falha depois da parada forçada devolve o job**, não só o nó interrompido: um commit cancelado no meio também libera o lease, com o contexto de limpeza.
+- O prazo de graça do worker é o `SHUTDOWN_TIMEOUT`, o mesmo da API (25s por padrão).
 - Se o `Claim` voltar com jobs depois que o sinal chegou (a corrida entre o claim e o SIGTERM), eles são liberados na hora em vez de começar.
 
 Na parada forçada, o `handle` libera o lease com um contexto que não foi cancelado:

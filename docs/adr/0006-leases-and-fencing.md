@@ -1,7 +1,7 @@
 # ADR 0006: Transações curtas com lease, heartbeat e fencing token
 
-- **Status:** Proposto
-- **Data:** 2026-10-27 (revisto em 2026-12-04, com a comparação com outras engines)
+- **Status:** Aceito
+- **Data:** 2026-10-27 (revisto em 2026-12-04, com a comparação com outras engines; aceito em 2026-12-04, com o M3)
 
 ## Contexto
 Um nó pode demorar (chamadas HTTP) e um worker pode ser pausado ou morrer. Outro worker precisa assumir sem que o primeiro grave um resultado duplicado ao voltar.

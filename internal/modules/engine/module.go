@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -66,13 +67,18 @@ func (m *Module) Health(ctx context.Context) error {
 
 func (m *Module) Routes(_ *http.ServeMux) {}
 
-func (m *Module) RunWorkers(ctx context.Context, concurrency, batchSize int) error {
+type WorkerOptions struct {
+	Concurrency int
+	BatchSize   int
+	Grace       time.Duration
+}
+
+func (m *Module) RunWorkers(ctx context.Context, o WorkerOptions) error {
 	opts := m.workerOpts
-	opts.Concurrency, opts.BatchSize = concurrency, batchSize
-	m.log.InfoContext(ctx, "workers started", slog.Int("concurrency", concurrency), slog.Int("batch_size", batchSize))
-	err := worker.New(m.runs, m.versions, m.nodes, m.log, opts).Run(ctx)
-	m.log.InfoContext(ctx, "workers drained")
-	return err
+	opts.Concurrency, opts.BatchSize, opts.Grace = o.Concurrency, o.BatchSize, o.Grace
+	m.log.InfoContext(ctx, "workers started",
+		slog.Int("concurrency", o.Concurrency), slog.Int("batch_size", o.BatchSize), slog.Duration("grace", o.Grace))
+	return worker.New(m.runs, m.versions, m.nodes, m.log, opts).Run(ctx)
 }
 
 // start is how a run begins until the M6 dispatcher exists; only tests call it.

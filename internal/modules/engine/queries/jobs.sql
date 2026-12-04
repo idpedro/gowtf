@@ -29,3 +29,8 @@ WHERE id = $1 AND lease_token = $2 AND status = 'running';
 UPDATE jobs
 SET locked_until = now() + sqlc.arg(lease_ms)::bigint * interval '1 millisecond'
 WHERE id = sqlc.arg(id) AND lease_token = sqlc.arg(lease_token) AND status = 'running';
+
+-- name: ReleaseJob :execrows
+UPDATE jobs
+SET status = 'pending', locked_until = NULL
+WHERE id = $1 AND lease_token = $2 AND status = 'running';

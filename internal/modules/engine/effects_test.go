@@ -147,7 +147,7 @@ func (h harness) publishNotify(t *testing.T, workspaceID, to string) string {
 func (h harness) worker(t *testing.T, name string, lease time.Duration) {
 	t.Helper()
 	opts := h.engine.workerOpts
-	opts.Concurrency, opts.BatchSize, opts.Lease = 2, 2, lease
+	opts.Concurrency, opts.BatchSize, opts.Lease, opts.Grace = 2, 2, lease, time.Second
 	log := h.engine.log.With(slog.String("worker", name))
 	w := worker.New(h.engine.runs, h.engine.versions, h.engine.nodes, log, opts)
 

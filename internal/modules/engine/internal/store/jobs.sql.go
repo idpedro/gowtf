@@ -121,3 +121,22 @@ func (q *Queries) FinishJob(ctx context.Context, arg FinishJobParams) (int64, er
 	}
 	return result.RowsAffected(), nil
 }
+
+const releaseJob = `-- name: ReleaseJob :execrows
+UPDATE jobs
+SET status = 'pending', locked_until = NULL
+WHERE id = $1 AND lease_token = $2 AND status = 'running'
+`
+
+type ReleaseJobParams struct {
+	ID         string
+	LeaseToken int64
+}
+
+func (q *Queries) ReleaseJob(ctx context.Context, arg ReleaseJobParams) (int64, error) {
+	result, err := q.db.Exec(ctx, releaseJob, arg.ID, arg.LeaseToken)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
