@@ -1,0 +1,154 @@
+version: "2"
+
+run:
+  relative-path-mode: gomod
+
+linters:
+  default: standard
+  enable:
+    - depguard
+    - forbidigo
+    - errorlint
+    - bodyclose
+    - noctx
+    - sloglint
+    - contextcheck
+
+  settings:
+    depguard:
+      rules:
+        platform:
+          files: ["**/internal/platform/**"]
+          deny:
+            - pkg: github.com/idpedro/gowtf/internal/modules
+              desc: platform is shared infrastructure and knows no business module
+            - pkg: github.com/idpedro/gowtf/internal/app
+              desc: only cmd/ may import the composition root
+
+        modules-no-app:
+          files: ["**/internal/modules/**"]
+          deny:
+            - pkg: github.com/idpedro/gowtf/internal/app
+              desc: modules never import the composition root
+
+        nodes:
+          files: ["**/internal/modules/nodes/**"]
+          deny:
+            - pkg: github.com/idpedro/gowtf/internal/modules/identity
+              desc: read the caller from platform/auth; identity is reached only through the composition root
+            - pkg: github.com/idpedro/gowtf/internal/modules/events
+              desc: nodes is a leaf module (ADR 0007)
+            - pkg: github.com/idpedro/gowtf/internal/modules/workflows
+              desc: nodes is a leaf module (ADR 0007)
+            - pkg: github.com/idpedro/gowtf/internal/modules/engine
+              desc: nodes is a leaf module (ADR 0007)
+            - pkg: github.com/idpedro/gowtf/internal/modules/history
+              desc: nodes is a leaf module (ADR 0007)
+
+        events:
+          files: ["**/internal/modules/events/**"]
+          deny:
+            - pkg: github.com/idpedro/gowtf/internal/modules/identity
+              desc: read the caller from platform/auth; identity is reached only through the composition root
+            - pkg: github.com/idpedro/gowtf/internal/modules/workflows
+              desc: events sits at the bottom of the graph; notify other modules through the outbox
+            - pkg: github.com/idpedro/gowtf/internal/modules/engine
+              desc: events sits at the bottom of the graph; notify other modules through the outbox
+            - pkg: github.com/idpedro/gowtf/internal/modules/history
+              desc: events sits at the bottom of the graph; notify other modules through the outbox
+            - pkg: github.com/idpedro/gowtf/internal/modules/nodes
+              desc: events does not know about node types
+
+        workflows:
+          files: ["**/internal/modules/workflows/**"]
+          deny:
+            - pkg: github.com/idpedro/gowtf/internal/modules/identity
+              desc: read the caller from platform/auth; identity is reached only through the composition root
+            - pkg: github.com/idpedro/gowtf/internal/modules/engine
+              desc: workflows must not depend on the engine; the engine loads compiled versions from workflows
+            - pkg: github.com/idpedro/gowtf/internal/modules/history
+              desc: history is a read model on top of the engine
+
+        engine:
+          files: ["**/internal/modules/engine/**"]
+          deny:
+            - pkg: github.com/idpedro/gowtf/internal/modules/identity
+              desc: read the caller from platform/auth; identity is reached only through the composition root
+            - pkg: github.com/idpedro/gowtf/internal/modules/history
+              desc: history reads from the engine, never the other way around
+
+        history:
+          files: ["**/internal/modules/history/**"]
+          deny:
+            - pkg: github.com/idpedro/gowtf/internal/modules/identity
+              desc: read the caller from platform/auth; identity is reached only through the composition root
+            - pkg: github.com/idpedro/gowtf/internal/modules/events
+              desc: history reads only from the engine facade
+            - pkg: github.com/idpedro/gowtf/internal/modules/workflows
+              desc: history reads only from the engine facade
+            - pkg: github.com/idpedro/gowtf/internal/modules/nodes
+              desc: history reads only from the engine facade
+
+        identity:
+          files: ["**/internal/modules/identity/**"]
+          deny:
+            - pkg: github.com/idpedro/gowtf/internal/modules/events
+              desc: identity sits outside the workflow graph and depends on no other module
+            - pkg: github.com/idpedro/gowtf/internal/modules/workflows
+              desc: identity sits outside the workflow graph and depends on no other module
+            - pkg: github.com/idpedro/gowtf/internal/modules/engine
+              desc: identity sits outside the workflow graph and depends on no other module
+            - pkg: github.com/idpedro/gowtf/internal/modules/history
+              desc: identity sits outside the workflow graph and depends on no other module
+            - pkg: github.com/idpedro/gowtf/internal/modules/nodes
+              desc: identity sits outside the workflow graph and depends on no other module
+
+        kernel-is-pure:
+          files: ["**/internal/modules/engine/internal/kernel/**"]
+          deny:
+            - pkg: github.com/jackc
+              desc: the kernel is pure (ADR 0003); persistence belongs to the engine around it
+            - pkg: database/sql
+              desc: the kernel is pure (ADR 0003)
+            - pkg: net
+              desc: the kernel is pure (ADR 0003); emit a command instead
+            - pkg: os
+              desc: the kernel is pure (ADR 0003)
+            - pkg: math/rand
+              desc: the kernel is deterministic (ADR 0003)
+            - pkg: crypto/rand
+              desc: the kernel is deterministic (ADR 0003)
+            - pkg: github.com/idpedro/gowtf/internal/platform
+              desc: the kernel is pure (ADR 0003)
+            - pkg: github.com/idpedro/gowtf/internal/modules
+              desc: the kernel owns its types; the engine adapts module data to them (ADR 0003)
+            - pkg: log
+              desc: the kernel is pure (ADR 0003); return what happened instead of logging it
+            - pkg: syscall
+              desc: the kernel is pure (ADR 0003)
+
+        sdk-is-public:
+          files: ["**/pkg/sdk/**"]
+          deny:
+            - pkg: github.com/idpedro/gowtf/internal
+              desc: the SDK is public and must not leak internal types
+
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: ^time\.(Now|Since|Until|Sleep|After|AfterFunc|Tick|NewTimer|NewTicker)$
+          msg: the kernel is pure (ADR 0003); receive "now" as a parameter
+
+  exclusions:
+    rules:
+      - path-except: internal/modules/engine/internal/kernel/
+        linters: [forbidigo]
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/idpedro/gowtf
