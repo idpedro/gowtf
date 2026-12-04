@@ -29,10 +29,10 @@ type harness struct {
 
 func registry(notify nodes.Executor) *nodes.Registry {
 	r := nodes.NewRegistry()
-	r.Register(trigger.Spec, nil)
-	r.Register(condition.Spec, condition.Predicate{})
-	r.Register(end.Spec, nil)
-	r.Register(notifySpec, notify)
+	r.RegisterTrigger(trigger.Spec)
+	r.RegisterCompute(condition.Spec, condition.Predicate{})
+	r.RegisterEnd(end.Spec)
+	r.RegisterEffect(notifySpec, notify)
 	return r
 }
 
@@ -50,6 +50,7 @@ func setupWith(t *testing.T, notify nodes.Executor) harness {
 	wf := workflows.New(workflows.Deps{DB: databasetest.Schema(t, workflows.Migrations()), Logger: log, Nodes: reg})
 	m := New(Deps{DB: db, Logger: log, Nodes: reg, Versions: wf.Facade()})
 	m.workerOpts.PollInterval = 10 * time.Millisecond
+	m.workerOpts.Retry.Base, m.workerOpts.Retry.Cap = time.Millisecond, 5*time.Millisecond
 	return harness{engine: m, workflows: wf.Facade(), db: db, logs: logs}
 }
 

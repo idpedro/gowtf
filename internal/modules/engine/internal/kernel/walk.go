@@ -18,7 +18,7 @@ func (k Kernel) walk(g Graph, run RunState, id string, now time.Time) (RunState,
 				NodeID:         n.ID,
 				Type:           n.Type,
 				Config:         n.Config,
-				IdempotencyKey: run.ID + ":" + n.ID,
+				IdempotencyKey: IdempotencyKey(run.ID, n.ID),
 			}}
 		case KindEnd:
 			return run.record(StepResult{NodeID: n.ID, Status: StepCompleted, Started: now, Finished: now}).complete(now)

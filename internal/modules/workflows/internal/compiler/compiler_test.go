@@ -16,7 +16,7 @@ import (
 
 type notifier struct{}
 
-func (notifier) Execute(context.Context, any, map[string]any) (map[string]any, error) {
+func (notifier) Execute(context.Context, nodes.Call) (map[string]any, error) {
 	return nil, nil
 }
 
@@ -28,10 +28,10 @@ var notify = nodes.Spec{
 
 func registry() *nodes.Registry {
 	r := nodes.NewRegistry()
-	r.Register(trigger.Spec, nil)
-	r.Register(condition.Spec, condition.Predicate{})
-	r.Register(notify, notifier{})
-	r.Register(end.Spec, nil)
+	r.RegisterTrigger(trigger.Spec)
+	r.RegisterCompute(condition.Spec, condition.Predicate{})
+	r.RegisterEffect(notify, notifier{})
+	r.RegisterEnd(end.Spec)
 	return r
 }
 

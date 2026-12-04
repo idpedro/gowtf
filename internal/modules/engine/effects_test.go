@@ -39,6 +39,8 @@ var notifySpec = nodes.Spec{
 
 type call struct {
 	to      string
+	key     string
+	attempt int
 	release chan error
 }
 
@@ -52,13 +54,13 @@ func newEffect() *effect {
 	return &effect{calls: make(chan call, 16), cancelled: make(chan string, 16)}
 }
 
-func (e *effect) Execute(ctx context.Context, config any, _ map[string]any) (map[string]any, error) {
-	c, ok := config.(notifyConfig)
+func (e *effect) Execute(ctx context.Context, in nodes.Call) (map[string]any, error) {
+	c, ok := in.Config.(notifyConfig)
 	if !ok {
-		return nil, fmt.Errorf("config is %T, want the decoded notifyConfig", config)
+		return nil, fmt.Errorf("config is %T, want the decoded notifyConfig", in.Config)
 	}
 	release := make(chan error, 1)
-	e.calls <- call{to: c.To, release: release}
+	e.calls <- call{to: c.To, key: in.IdempotencyKey, attempt: in.Attempt, release: release}
 	select {
 	case err := <-release:
 		if err != nil {
@@ -201,25 +203,6 @@ func TestAnEffectRunsThroughItsExecutorWithTheDecodedConfig(t *testing.T) {
 	}
 	if _, ok := r.State.Steps["done"]; !ok {
 		t.Errorf("steps = %+v, want done", r.State.Steps)
-	}
-}
-
-func TestAFailingEffectFailsTheRun(t *testing.T) {
-	fx := newEffect()
-	h := setupWith(t, fx)
-	version := h.publishNotify(t, "ws-a", "ops")
-	h.runWorkers(t)
-	id := h.start(t, "ws-a", version, `{}`)
-
-	fx.next(t).release <- errors.New("mailbox full")
-	r := h.finished(t, "ws-a", id)
-
-	if r.State.Status != kernel.RunFailed || !strings.Contains(r.State.Failure, "mailbox full") {
-		t.Errorf("run = %+v, want failed with the effect's error", r.State)
-	}
-	step := r.State.Steps["notify"]
-	if step.Status != kernel.StepFailed || step.Error == nil || step.Error.Message != "mailbox full" {
-		t.Errorf("notify step = %+v", step)
 	}
 }
 

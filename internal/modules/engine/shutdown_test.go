@@ -17,6 +17,8 @@ type workerQueue interface {
 	Release(ctx context.Context, job run.Job) (bool, error)
 	Load(ctx context.Context, workspaceID, runID string) (run.Run, error)
 	Commit(ctx context.Context, job run.Job, before, after kernel.RunState, cmds []kernel.Command) error
+	Retry(ctx context.Context, job run.Job, delay time.Duration, lastError string) error
+	Bury(ctx context.Context, job run.Job, lastError string, before, after kernel.RunState, cmds []kernel.Command) error
 }
 
 type stoppable struct {

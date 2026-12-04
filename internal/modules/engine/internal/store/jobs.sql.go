@@ -9,6 +9,26 @@ import (
 	"context"
 )
 
+const buryJob = `-- name: BuryJob :execrows
+UPDATE jobs
+SET status = 'dead', locked_until = NULL, last_error = $1::text
+WHERE id = $2 AND lease_token = $3 AND status = 'running'
+`
+
+type BuryJobParams struct {
+	LastError  string
+	ID         string
+	LeaseToken int64
+}
+
+func (q *Queries) BuryJob(ctx context.Context, arg BuryJobParams) (int64, error) {
+	result, err := q.db.Exec(ctx, buryJob, arg.LastError, arg.ID, arg.LeaseToken)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const claimJobs = `-- name: ClaimJobs :many
 WITH next AS (
     SELECT id
@@ -25,7 +45,7 @@ SET status       = 'running',
     lease_token  = j.lease_token + 1
 FROM next
 WHERE j.id = next.id
-RETURNING j.id, j.workspace_id, j.run_id, j.node_id, j.lease_token
+RETURNING j.id, j.workspace_id, j.run_id, j.node_id, j.lease_token, j.attempt
 `
 
 type ClaimJobsParams struct {
@@ -39,6 +59,7 @@ type ClaimJobsRow struct {
 	RunID       string
 	NodeID      *string
 	LeaseToken  int64
+	Attempt     int32
 }
 
 func (q *Queries) ClaimJobs(ctx context.Context, arg ClaimJobsParams) ([]ClaimJobsRow, error) {
@@ -56,6 +77,7 @@ func (q *Queries) ClaimJobs(ctx context.Context, arg ClaimJobsParams) ([]ClaimJo
 			&i.RunID,
 			&i.NodeID,
 			&i.LeaseToken,
+			&i.Attempt,
 		); err != nil {
 			return nil, err
 		}
@@ -135,6 +157,36 @@ type ReleaseJobParams struct {
 
 func (q *Queries) ReleaseJob(ctx context.Context, arg ReleaseJobParams) (int64, error) {
 	result, err := q.db.Exec(ctx, releaseJob, arg.ID, arg.LeaseToken)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const retryJob = `-- name: RetryJob :execrows
+UPDATE jobs
+SET status       = 'pending',
+    locked_until = NULL,
+    run_at       = now() + $1::bigint * interval '1 millisecond',
+    attempt      = attempt + 1,
+    last_error   = $2::text
+WHERE id = $3 AND lease_token = $4 AND status = 'running'
+`
+
+type RetryJobParams struct {
+	DelayMs    int64
+	LastError  string
+	ID         string
+	LeaseToken int64
+}
+
+func (q *Queries) RetryJob(ctx context.Context, arg RetryJobParams) (int64, error) {
+	result, err := q.db.Exec(ctx, retryJob,
+		arg.DelayMs,
+		arg.LastError,
+		arg.ID,
+		arg.LeaseToken,
+	)
 	if err != nil {
 		return 0, err
 	}

@@ -25,7 +25,7 @@ type recipient struct {
 
 type stubEffect struct{}
 
-func (stubEffect) Execute(context.Context, any, map[string]any) (map[string]any, error) {
+func (stubEffect) Execute(context.Context, nodes.Call) (map[string]any, error) {
 	return nil, nil
 }
 
@@ -43,10 +43,10 @@ func effectSpec(typ string) nodes.Spec {
 
 func registry() *nodes.Registry {
 	r := nodes.NewRegistry()
-	r.Register(condition.Spec, condition.Predicate{})
-	r.Register(end.Spec, nil)
-	r.Register(effectSpec("http"), stubEffect{})
-	r.Register(effectSpec("send_mail"), stubEffect{})
+	r.RegisterCompute(condition.Spec, condition.Predicate{})
+	r.RegisterEnd(end.Spec)
+	r.RegisterEffect(effectSpec("http"), stubEffect{})
+	r.RegisterEffect(effectSpec("send_mail"), stubEffect{})
 	return r
 }
 

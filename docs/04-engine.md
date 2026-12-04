@@ -16,7 +16,7 @@
 workflows            → o documento editável (rascunho)
 workflows.versions   → snapshot imutável e compilado do grafo, criado na publicação
 runs                 → uma execução, presa a uma versão
-step_executions      → um registro por passo: entrada, saída, erro, tentativa
+step_executions      → um registro por passo: entrada, saída, erro
 ```
 
 Editar um workflow nunca afeta execuções em andamento. Migrar uma execução para uma versão nova só com um **mapeamento explícito de nós**, validado antes (é assim no Camunda e no Temporal). Opções para o usuário quando publica uma versão nova: manter as execuções na versão antiga (padrão) ou cancelar e disparar de novo na nova.
@@ -128,11 +128,11 @@ type StepResult struct {
 ```sql
 engine.runs            (id, workspace_id, workflow_version_id, status, current_node, failure, trigger_event jsonb, created_at, started_at, finished_at)
 engine.step_executions (workspace_id, run_id, node_id, status, branch, output jsonb, error jsonb, started_at, finished_at)
-engine.jobs            (id, workspace_id, run_id, node_id, status, run_at, lease_token, locked_until)
+engine.jobs            (id, workspace_id, run_id, node_id, status, run_at, lease_token, locked_until, attempt, last_error)
 engine.join_state      (run_id, node_id, arrived, expected)   -- M5, com os ramos paralelos
 ```
 
-Cada tabela entra no milestone que a usa: o `attempt` (em `jobs` e `step_executions`) chega com os retries no M4, e o `join_state` com os ramos paralelos no M5.
+Cada tabela entra no milestone que a usa: o `attempt` e o `last_error` dos jobs chegaram com os retries no M4, e o `join_state` chega com os ramos paralelos no M5. O `step_executions` não tem `attempt`: as tentativas que falharam passageiramente não viram passo, então o histórico tem um passo por nó, com o resultado final; quantas tentativas ele levou está no job.
 
 **Um registro por passo, só com inserções**, em vez de um JSONB único por execução:
 - Ramos paralelos gravam em linhas diferentes, sem sobrescrever um ao outro.
@@ -197,7 +197,7 @@ RETURNING j.id, j.run_id, j.node_id, j.lease_token;
 
 Commit imediato. Detalhes do `SKIP LOCKED` em [06 · Concorrência no Postgres](06-postgres-concurrency.md).
 
-- **O claim não conta tentativa.** Lease perdido (worker morto, pausado ou desligado) é falha da fila, não do passo. O `lease_token` já conta os claims; a tentativa (`attempt`) só existe quando os retries chegarem (M4), e só anda quando o passo falha de verdade. É o que fazem o Inngest, o Zeebe e o Hatchet ([ADR 0006](adr/0006-leases-and-fencing.md)).
+- **O claim não conta tentativa.** Lease perdido (worker morto, pausado ou desligado) é falha da fila, não do passo. O `lease_token` já conta os claims; a tentativa (`attempt`) só anda quando o passo falha de verdade ([Retries](#retries-sick-sick-sick)). É o que fazem o Inngest, o Zeebe e o Hatchet ([ADR 0006](adr/0006-leases-and-fencing.md)).
 - **O lote nunca é maior que as vagas livres.** Um job pego já está com o prazo correndo; se ficasse esperando atrás de outro numa fila local, sem heartbeat, o lease venceria e outro worker o pegaria. Por isso o `LIMIT` é `min(lote, goroutines livres)`, e cada job pego começa a rodar na hora.
 
 ### 2. Processamento com heartbeat
@@ -255,7 +255,7 @@ WHERE id = $1 AND lease_token = $2 AND status = 'running';
 
 - **Só o `!ok` cancela o nó.** Um erro do banco no heartbeat não diz que outro worker assumiu; com três tiques por lease, sobram duas chances antes do prazo vencer. Se vencer e ninguém pegar o job, o próximo heartbeat bem-sucedido renova normalmente, porque o token ainda é o dele.
 - **Job de effect que a run não espera não executa.** Antes de chamar o executor, o worker confere se a run está parada naquele nó (`RunState.Awaits`). Um job repetido ou atrasado só é marcado `done`, sem efeito duplicado.
-- **O `input` do `Execute` vai vazio** até as expressões `{{ }}` existirem; o executor trabalha só com a config.
+- **O executor recebe um `nodes.Call`:** a config decodificada, a chave de idempotência e o número da tentativa. O `input` entra no `Call` com as expressões `{{ }}`; até lá, o executor trabalha só com a config.
 - O heartbeat usa o `pgxpool.Pool`, que é seguro para várias goroutines.
 - O prazo é calculado com o **relógio do banco** (`now()`), nunca com o do worker. Relógios de máquinas divergem.
 - A maioria dos passos termina antes do primeiro heartbeat. O custo só aparece nos passos longos, e é pequeno.
@@ -294,6 +294,7 @@ Gravar o resultado e enfileirar o próximo passo é **atômico**, porque a fila 
 | **Claim** | Uma vez, ao pegar o job | **Incrementa** | agora + 30s |
 | **Heartbeat** | A cada ~10s, durante o nó | Só confere | agora + 30s |
 | **Commit** | Uma vez, no final | Só confere | — (job vira `done`) |
+| **Reagendar / dead letter** | No lugar do commit, se o effect falhou | Só confere | — (job vira `pending` ou `dead`) |
 
 Analogia: o cartão do quarto de hotel. O check-in dá o cartão 8; pedir mais tempo na recepção muda o horário de saída, não o cartão; se você não pedir e o horário passar, o próximo hóspede recebe o cartão 9 e o seu não abre mais a porta.
 
@@ -378,11 +379,31 @@ O Wait só lê o contexto se a duração depender de um dado ("espera até `{{ t
 
 | Erro | Exemplos | Tratamento |
 |---|---|---|
-| Transitório | Timeout, 5xx, 429 | Backoff exponencial com jitter e limite de tentativas |
-| Permanente | 400, 401, 404, payload inválido | Falha o passo na hora; execução `FAILED` com o erro visível |
-| Esgotou as tentativas | — | Execução `FAILED`, job na *dead letter*, reexecução manual possível |
+| Transitório | Timeout, 5xx, 429 | O job volta à fila com espera crescente, até o limite de tentativas |
+| Permanente | 400, 401, 404, endereço inválido | Falha o passo na hora; execução `failed` com o erro visível |
+| Esgotou as tentativas | — | Job na *dead letter* com o último erro; execução `failed` com o número de tentativas no motivo |
 
-Em Go: tipos de erro próprios e `errors.As` para classificar. Interrupção por desligamento **não conta** como tentativa.
+**Todo erro é transitório, a menos que o tipo de nó diga o contrário.** Tentar de novo por engano custa um atraso; desistir por engano perde o efeito. O executor marca o erro definitivo com `nodes.Permanent(err)`, e o worker classifica com `errors.As` (o `Permanent` pode estar embrulhado em outros erros).
+
+**Tentar de novo é assunto da fila, não do kernel.** O worker transforma o resultado do effect num de três desfechos, e cada um tem a sua escrita, sempre com o `lease_token` no `WHERE`:
+
+| Desfecho | Quando | Escrita |
+|---|---|---|
+| Avançou | Sucesso ou erro permanente | `Commit`: job `done`, passo, run e próximo job, numa transação |
+| Reagendar | Erro transitório e ainda há tentativas | `Retry`: job volta a `pending` com `run_at = now() + espera`, `attempt + 1` e o `last_error`; nenhum passo gravado |
+| Dead letter | Erro transitório na última tentativa | `Bury`: job `dead` com o `last_error`, mais o passo falho e a run `failed`, na mesma transação |
+
+O kernel só vê o resultado final: o passo concluído, ou o passo falho (na dead letter, com "gave up after 5 attempts: ..." na mensagem). Um reagendamento não passa pelo `Advance`, e a run continua `running`, esperando o mesmo nó.
+
+**A espera cresce a cada tentativa, com sorteio (*full jitter*):** o teto da tentativa N é `min(base × 2^(N-1), teto)`, e a espera é sorteada entre 0 e esse valor. Com base 1s e teto 5 min: até 1s, 2s, 4s, 8s... Sem o sorteio, mil execuções que falharam juntas voltariam todas no mesmo segundo e derrubariam o serviço de novo. O `run_at` usa o relógio do banco, como o lease.
+
+**Padrões:** 5 tentativas, base 1s, teto 5 min, iguais para todos os nós (`worker.DefaultRetry`). O sorteio é injetável (`Retry.Draw`) para os testes fixarem a espera. Configuração por nó fica para quando alguém precisar.
+
+**A dead letter é um status do job, não outra tabela.** O job `dead` guarda o `last_error` e as referências da run e do nó, e o claim não o pega mais. Reabrir uma execução da dead letter é o PED-19.
+
+**Só falha do passo conta tentativa.** Desligamento (`Release`) e lease perdido não mexem no `attempt` ([ADR 0006](adr/0006-leases-and-fencing.md)): o próximo worker repete a mesma tentativa, com o mesmo número. Um worker que perdeu o job e tenta reagendá-lo ou enterrá-lo recebe `ErrLeaseLost`, e o job fica como o dono atual deixou.
+
+**A chave de idempotência é calculada, nunca gravada.** `kernel.IdempotencyKey(run_id, node_id)` é a única que monta a chave; o kernel a põe no `RunAction` e o worker a obtém do job (`Job.IdempotencyKey`). Toda tentativa manda a mesma chave e o seu número (`Call.Attempt`, a partir de 1), para o serviço externo reconhecer a repetição.
 
 ## Ramos paralelos e join
 
