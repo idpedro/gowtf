@@ -52,6 +52,40 @@ func Advance(g Graph, run RunState, in StepResult, now time.Time) (RunState, []C
 - Padrão *functional core, imperative shell*: uma camada externa executa os comandos e persiste o resultado.
 - Ramificações, condições, esperas e retries são testados com testes de tabela comuns, sem mocks.
 
+### O kernel como microkernel (M1)
+
+O kernel conhece só o **`Kind`** de cada nó, nunca a semântica de um tipo concreto. Os tipos (`condition`, `http`, `send_mail`...) são plug-ins, como em [05 · Nós e sistema de tipos](05-nodes-and-type-system.md).
+
+```go
+type Predicate interface {
+	Check(n Node, run RunState) (bool, error)
+}
+
+k := kernel.New(map[string]kernel.Predicate{condition.Type: condition.Node{}})
+run, cmds := k.Advance(g, run, in, now)
+```
+
+- **`pure`:** conferido na hora pelo `Predicate` registrado para o `Type` do nó. Não vira job: é a otimização de "executar em sequência os nós puros" (ver Performance) desde o começo.
+- **O predicado só confere; quem roteia é o kernel.** A condição responde `true` ou `false` ("o status é 200?") e não conhece ramo, aresta nem próximo nó. O kernel transforma a resposta em ramo, grava em `StepResult.Branch` (é dali que a timeline lê) e segue pela aresta. `error` não é "deu falso": é "não dá para responder" (caminho inválido, comparar texto com número), e falha a execução.
+- **Predicado não tem saída.** Nada de montar JSON para guardar um booleano.
+- **`effect`:** devolve `RunAction` com `Type` e `Config`. Quem executa é o shell, não o kernel.
+- **`end`:** devolve `Complete`.
+- **Inversão de controle:** o kernel declara a interface e recebe as implementações no `New`. A dependência vai num sentido só: `kernel/condition` importa o `kernel`, nunca o contrário. No M2 a condição muda para o módulo `nodes`, e o engine liga o registro de nós a essa interface. Nós puros que produzem dados (`set`, `transform`) trazem a interface deles quando chegarem: devolvem saída e seguem pela aresta única, sem escolher ramo.
+- **A assinatura do ADR 0003 continua**, como método de um `Kernel` montado com as dependências: o ADR decide sobre pureza, não sobre função solta.
+- **Risco:** o lint (forbidigo, depguard) só garante a pureza dentro de `kernel/`. Quando os nós puros forem para o módulo `nodes` (M2), a regra precisa cobrir os pacotes deles, ou um predicado pode ler o relógio sem ninguém perceber.
+- **Config decodificada a cada checagem:** hoje a condição faz `json.Unmarshal` da config toda vez. No M2 isso vai para o `ParseConfig` da `Spec`, uma vez só, na publicação, e a versão compilada guarda a config pronta.
+- O `Kind` está no grafo porque o `Graph` do kernel é a versão **compilada**: no M2 o compilador preenche o `Kind` a partir da `Spec` registrada.
+
+### Comportamento do `Advance`
+
+- **Início:** uma execução `pending` começa no `Graph.Start`; a entrada é ignorada.
+- **Resultado fora de hora não faz nada.** Resultado para um nó que a execução não está esperando (`Current`), ou para uma execução já terminada, devolve a execução igual e nenhum comando. A entrega é pelo menos uma vez, e um resultado repetido não pode avançar a execução duas vezes.
+- **Grafo malformado vira `Fail`** com o motivo: nó inexistente, aresta faltando, ramo faltando, kind desconhecido, predicado não registrado, nós puros em ciclo. A validação de verdade fica na compilação (M2); aqui é a última barreira.
+- **Passo com falha falha a execução.** Retries entram depois.
+- **As transições moram no `RunState`** (`start`, `record`, `await`, `complete`, `fail`), num lugar só. O estado de entrada não é alterado: `Steps` é copiado antes de receber um passo novo, porque map em Go é referência.
+- **Condição (`kernel/condition`):** config `{"path": "steps.fetch_order.output.status", "op": "eq", "value": "paid"}`. O caminho começa em `trigger` ou em `steps.<node_id>.status|output`, e um segmento numérico indexa array. Os operadores são `eq`, `neq`, `gt`, `gte`, `lt`, `lte` e `exists`. Caminho ausente dá `false` (e `true` no `neq`). Comparar ordem entre valores que não são números falha a execução. As expressões `{{ }}` substituem esse formato mais adiante.
+- `Schedule` ainda não existe: entra junto com o nó de espera.
+
 ## Contexto da execução
 
 Dois "contextos" diferentes coexistem e não devem ser confundidos:

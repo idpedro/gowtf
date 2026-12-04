@@ -17,7 +17,7 @@ O mesmo schema alimenta a validação na entrada, o autocomplete no editor e a c
 
 ## Status
 
-**M0 · Fundação** concluído: layout do monólito modular, fronteiras verificadas no CI, Postgres com um schema por módulo e o admin conversando com a API. Próximo: **M1**, o núcleo puro da engine. Plano completo em [08 · Milestones](docs/08-milestones.md).
+**M0 · Fundação** concluído: layout do monólito modular, fronteiras verificadas no CI, Postgres com um schema por módulo e o admin conversando com a API. **M1** (núcleo puro da engine) em andamento na branch `feat/m1-kernel`. Plano completo em [08 · Milestones](docs/08-milestones.md).
 
 ## Rodar
 

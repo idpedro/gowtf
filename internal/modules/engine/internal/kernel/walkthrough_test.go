@@ -1,0 +1,139 @@
+package kernel_test
+
+import (
+	_ "embed"
+	"encoding/json"
+	"maps"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/idpedro/gowtf/internal/modules/engine/internal/kernel"
+	"github.com/idpedro/gowtf/internal/modules/engine/internal/kernel/condition"
+)
+
+//go:embed testdata/order_fulfillment.json
+var orderFulfillment []byte
+
+func TestAdvanceDrivesARunToTheEnd(t *testing.T) {
+	var g kernel.Graph
+	if err := json.Unmarshal(orderFulfillment, &g); err != nil {
+		t.Fatalf("decode graph: %v", err)
+	}
+	k := kernel.New(map[string]kernel.Predicate{condition.Type: condition.Node{}})
+
+	tests := []struct {
+		name        string
+		trigger     string
+		outputs     map[string]string
+		failures    map[string]string
+		wantActions []string
+		wantSteps   []string
+		wantStatus  kernel.RunStatus
+		wantFailure string
+	}{
+		{
+			name:    "paid high value order notifies the customer",
+			trigger: `{"data":{"order_id":"o-1","amount":250}}`,
+			outputs: map[string]string{
+				"fetch_order": `{"status":"paid"}`,
+				"notify_vip":  `{"message_id":"m-1"}`,
+			},
+			wantActions: []string{"fetch_order", "notify_vip"},
+			wantSteps:   []string{"fetch_order", "fulfilled", "is_high_value", "is_paid", "notify_vip"},
+			wantStatus:  kernel.RunCompleted,
+		},
+		{
+			name:        "paid low value order ends without notifying",
+			trigger:     `{"data":{"order_id":"o-2","amount":40}}`,
+			outputs:     map[string]string{"fetch_order": `{"status":"paid"}`},
+			wantActions: []string{"fetch_order"},
+			wantSteps:   []string{"fetch_order", "fulfilled", "is_high_value", "is_paid"},
+			wantStatus:  kernel.RunCompleted,
+		},
+		{
+			name:    "unpaid order is cancelled",
+			trigger: `{"data":{"order_id":"o-3","amount":250}}`,
+			outputs: map[string]string{
+				"fetch_order":  `{"status":"pending"}`,
+				"cancel_order": `{}`,
+			},
+			wantActions: []string{"fetch_order", "cancel_order"},
+			wantSteps:   []string{"cancel_order", "cancelled", "fetch_order", "is_paid"},
+			wantStatus:  kernel.RunCompleted,
+		},
+		{
+			name:        "failed action fails the run",
+			trigger:     `{"data":{"order_id":"o-4","amount":250}}`,
+			failures:    map[string]string{"fetch_order": "503 from shop"},
+			wantActions: []string{"fetch_order"},
+			wantSteps:   []string{"fetch_order"},
+			wantStatus:  kernel.RunFailed,
+			wantFailure: `node "fetch_order" failed: 503 from shop`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			now := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+			run := kernel.RunState{ID: "run-1", Status: kernel.RunPending, Trigger: json.RawMessage(tt.trigger)}
+
+			run, cmds := k.Advance(g, run, kernel.StepResult{}, now)
+
+			var actions []string
+			for range 10 {
+				if len(cmds) != 1 {
+					t.Fatalf("got %d commands, want exactly 1: %#v", len(cmds), cmds)
+				}
+				action, ok := cmds[0].(kernel.RunAction)
+				if !ok {
+					break
+				}
+				actions = append(actions, action.NodeID)
+				if want := "run-1:" + action.NodeID; action.IdempotencyKey != want {
+					t.Errorf("idempotency key = %q, want %q", action.IdempotencyKey, want)
+				}
+
+				result := kernel.StepResult{NodeID: action.NodeID, Status: kernel.StepCompleted, Started: now}
+				if out, ok := tt.outputs[action.NodeID]; ok {
+					result.Output = json.RawMessage(out)
+				}
+				if msg, ok := tt.failures[action.NodeID]; ok {
+					result.Status = kernel.StepFailed
+					result.Error = &kernel.StepError{Message: msg}
+				}
+				now = now.Add(time.Second)
+				result.Finished = now
+				run, cmds = k.Advance(g, run, result, now)
+			}
+
+			if !slices.Equal(actions, tt.wantActions) {
+				t.Errorf("actions = %v, want %v", actions, tt.wantActions)
+			}
+			if run.Status != tt.wantStatus {
+				t.Errorf("status = %q, want %q", run.Status, tt.wantStatus)
+			}
+			if run.Failure != tt.wantFailure {
+				t.Errorf("failure = %q, want %q", run.Failure, tt.wantFailure)
+			}
+			if steps := slices.Sorted(maps.Keys(run.Steps)); !slices.Equal(steps, tt.wantSteps) {
+				t.Errorf("steps = %v, want %v", steps, tt.wantSteps)
+			}
+			if !run.FinishedAt.Equal(now) {
+				t.Errorf("finished at = %v, want %v", run.FinishedAt, now)
+			}
+			switch cmds[0].(type) {
+			case kernel.Complete:
+				if tt.wantStatus != kernel.RunCompleted {
+					t.Errorf("got Complete, want status %q", tt.wantStatus)
+				}
+			case kernel.Fail:
+				if tt.wantStatus != kernel.RunFailed {
+					t.Errorf("got Fail, want status %q", tt.wantStatus)
+				}
+			default:
+				t.Errorf("last command = %#v, want Complete or Fail", cmds[0])
+			}
+		})
+	}
+}
