@@ -11,6 +11,7 @@ Engine de workflow orientada a eventos, em Go: monólito modular com um schema d
 Leia antes do trabalho correspondente:
 
 - [docs/02-architecture.md](docs/02-architecture.md): módulos, direção das dependências, layout e como as fronteiras são verificadas.
+- [docs/conventions/code.md](docs/conventions/code.md): sempre que escrever ou revisar código Go. Responsabilidade por dono, nomes, arquivos, erros e testes, com o checklist de revisão.
 - [docs/conventions/modules.md](docs/conventions/modules.md): criar ou mudar um módulo, um agregado, uma migration ou uma chamada entre módulos.
 - [docs/conventions/environment.md](docs/conventions/environment.md): variável de ambiente nova, `platform/config`, infra local.
 - [docs/conventions/web.md](docs/conventions/web.md): qualquer mudança no admin.
