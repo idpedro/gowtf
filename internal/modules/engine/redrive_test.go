@@ -148,7 +148,7 @@ func TestARedriveRunsAnUncertainEffectThatMustNotRunTwice(t *testing.T) {
 	version := h.publishEffect(t, "ws-a", notifyOnceSpec.Type, "ops")
 	h.dyingWorker(t, "first", 1)
 	id := h.start(t, "ws-a", version, `{}`)
-	fx.next(t)
+	h.crash(t, fx)
 	h.worker(t, "second", time.Minute)
 	r := h.finished(t, "ws-a", id)
 	if step := r.State.Steps["notify"]; step.Error == nil || step.Error.Message != worker.UncertainEffect {
@@ -176,7 +176,7 @@ func TestARedriveRunsAJobTheCrashLimitBuried(t *testing.T) {
 	h.dyingWorker(t, "crashing", 8)
 	id := h.start(t, "ws-a", version, `{}`)
 	for range h.engine.workerOpts.CrashLimit {
-		fx.next(t)
+		h.crash(t, fx)
 	}
 	reason := worker.CrashReason(run.Job{NodeID: "notify"}, int64(h.engine.workerOpts.CrashLimit+1))
 	if r := h.finished(t, "ws-a", id); r.State.Steps["notify"].Error == nil || r.State.Steps["notify"].Error.Message != reason {

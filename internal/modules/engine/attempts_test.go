@@ -59,7 +59,7 @@ func (frozen) ExtendLease(context.Context, run.Job, time.Duration) (bool, error)
 func (h harness) dyingWorker(t *testing.T, name string, concurrency int) {
 	t.Helper()
 	opts := h.engine.workerOpts
-	opts.Concurrency, opts.BatchSize, opts.Lease, opts.Grace = concurrency, concurrency, 400*time.Millisecond, 100*time.Millisecond
+	opts.Concurrency, opts.BatchSize, opts.Lease, opts.Grace = concurrency, concurrency, time.Minute, 100*time.Millisecond
 	w := worker.New(frozen{h.engine.runs}, h.engine.versions, h.engine.nodes, h.engine.log.With(slog.String("worker", name)), opts)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -71,6 +71,14 @@ func (h harness) dyingWorker(t *testing.T, name string, concurrency int) {
 			t.Errorf("worker %s: %v", name, err)
 		}
 	})
+}
+
+// crash waits for the effect call of a dying worker and expires its lease, as if the worker had died mid-effect.
+func (h harness) crash(t *testing.T, fx *effect) call {
+	t.Helper()
+	c := fx.next(t)
+	h.expireLeases(t)
+	return c
 }
 
 type effectFunc func(ctx context.Context, call nodes.Call) (map[string]any, error)
@@ -116,7 +124,7 @@ func TestAWorkerThatDiesMidStepIsReplacedAndAResendableEffectRunsAgain(t *testin
 
 	h.dyingWorker(t, "first", 1)
 	id := h.start(t, "ws-a", version, `{}`)
-	fx.next(t)
+	h.crash(t, fx)
 
 	h.worker(t, "second", time.Minute)
 	again := fx.next(t)
@@ -139,7 +147,7 @@ func TestAWorkerThatDiesMidStepFailsAnEffectThatMustNotRunTwice(t *testing.T) {
 
 	h.dyingWorker(t, "first", 1)
 	id := h.start(t, "ws-a", version, `{}`)
-	fx.next(t)
+	h.crash(t, fx)
 
 	h.worker(t, "second", time.Minute)
 	r := h.finished(t, "ws-a", id)
@@ -168,7 +176,7 @@ func TestAJobThatKeepsCrashingTheWorkerGoesToTheDeadLetter(t *testing.T) {
 	h.dyingWorker(t, "crashing", 8)
 	id := h.start(t, "ws-a", version, `{}`)
 	for range h.engine.workerOpts.CrashLimit {
-		fx.next(t)
+		h.crash(t, fx)
 	}
 	r := h.finished(t, "ws-a", id)
 

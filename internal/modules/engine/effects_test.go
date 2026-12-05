@@ -155,7 +155,7 @@ func (h harness) publishEffect(t *testing.T, workspaceID, nodeType, to string) s
 func (h harness) worker(t *testing.T, name string, lease time.Duration) {
 	t.Helper()
 	opts := h.engine.workerOpts
-	opts.Concurrency, opts.BatchSize, opts.Lease, opts.Grace = 2, 2, lease, time.Second
+	opts.Concurrency, opts.BatchSize, opts.Lease, opts.Grace = 1, 1, lease, time.Second
 	log := h.engine.log.With(slog.String("worker", name))
 	w := worker.New(h.engine.runs, h.engine.versions, h.engine.nodes, log, opts)
 
@@ -175,6 +175,26 @@ func (h harness) expireLeases(t *testing.T) {
 	if _, err := h.db.Exec(t.Context(), "UPDATE jobs SET locked_until = now() - interval '1 second' WHERE status = 'running'"); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func (h harness) leaseExtended(t *testing.T, runID string) {
+	t.Helper()
+	const q = "SELECT locked_until FROM jobs WHERE run_id = $1 AND node_id = 'notify'"
+	var claimed, now time.Time
+	if err := h.db.QueryRow(t.Context(), q, runID).Scan(&claimed); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := h.db.QueryRow(t.Context(), q, runID).Scan(&now); err != nil {
+			t.Fatal(err)
+		}
+		if now.After(claimed) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the heartbeat did not extend the lease")
 }
 
 func (h harness) count(t *testing.T, query string, args ...any) int {
@@ -255,6 +275,7 @@ func TestTheHeartbeatKeepsALongEffectWithItsWorker(t *testing.T) {
 	h.worker(t, "first", lease)
 	id := h.start(t, "ws-a", version, `{}`)
 	c := fx.next(t)
+	h.leaseExtended(t, id)
 	h.worker(t, "second", lease)
 
 	time.Sleep(4 * lease)
