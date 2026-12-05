@@ -23,6 +23,7 @@ func TestLoadDefaults(t *testing.T) {
 		ShutdownTimeout:     25 * time.Second,
 		WorkerConcurrency:   4,
 		WorkerBatchSize:     10,
+		NodesSMTPAddr:       "127.0.0.1:51025",
 	}
 	if cfg != want {
 		t.Errorf("got %+v, want %+v", cfg, want)
@@ -58,8 +59,23 @@ func TestLoadReportsEveryOutOfRangeValue(t *testing.T) {
 		"WORKER_CONCURRENCY":      "-1",
 		"WORKER_BATCH_SIZE":       "0",
 		"SHUTDOWN_TIMEOUT":        "-1s",
+		"NODES_SMTP_ADDR":         "mailpit",
 	})
-	assertMentions(t, err, "DB_MAX_CONNS_PER_MODULE", "WORKER_CONCURRENCY", "WORKER_BATCH_SIZE", "SHUTDOWN_TIMEOUT")
+	assertMentions(t, err, "DB_MAX_CONNS_PER_MODULE", "WORKER_CONCURRENCY", "WORKER_BATCH_SIZE", "SHUTDOWN_TIMEOUT", "NODES_SMTP_ADDR")
+}
+
+func TestLoadReadsTheSMTPAddress(t *testing.T) {
+	cfg, err := config.Load(map[string]string{"DATABASE_URL": "postgres://x", "NODES_SMTP_ADDR": "smtp.example.com:587"})
+	if err != nil || cfg.NodesSMTPAddr != "smtp.example.com:587" {
+		t.Errorf("Load = %q, %v; want the address read", cfg.NodesSMTPAddr, err)
+	}
+}
+
+func TestLoadRefusesAnSMTPAddressWithoutAPort(t *testing.T) {
+	for _, addr := range []string{"mailpit", "mailpit:", ":"} {
+		_, err := config.Load(map[string]string{"DATABASE_URL": "postgres://x", "NODES_SMTP_ADDR": addr})
+		assertMentions(t, err, "NODES_SMTP_ADDR")
+	}
 }
 
 func assertMentions(t *testing.T, err error, keys ...string) {

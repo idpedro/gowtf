@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"reflect"
 	"strings"
@@ -22,6 +23,7 @@ type Config struct {
 	WorkerConcurrency             int           `env:"WORKER_CONCURRENCY"          envDefault:"4"`
 	WorkerBatchSize               int           `env:"WORKER_BATCH_SIZE"           envDefault:"10"`
 	NodesHTTPAllowPrivateNetworks bool          `env:"NODES_HTTP_ALLOW_PRIVATE_NETWORKS" envDefault:"false"`
+	NodesSMTPAddr                 string        `env:"NODES_SMTP_ADDR"             envDefault:"127.0.0.1:51025"`
 }
 
 type LogFormat string
@@ -64,6 +66,9 @@ func (c Config) validate() error {
 	}
 	if c.ShutdownTimeout <= 0 {
 		errs = append(errs, errors.New("SHUTDOWN_TIMEOUT must be positive"))
+	}
+	if _, port, err := net.SplitHostPort(c.NodesSMTPAddr); err != nil || port == "" {
+		errs = append(errs, fmt.Errorf("NODES_SMTP_ADDR must be host:port, got %q", c.NodesSMTPAddr))
 	}
 	return errors.Join(errs...)
 }
