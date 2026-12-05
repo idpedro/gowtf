@@ -19,10 +19,11 @@ SET status = sqlc.arg(status), current_node = sqlc.narg(current_node), failure =
 WHERE workspace_id = sqlc.arg(workspace_id) AND id = sqlc.arg(id) AND status = 'failed';
 
 -- name: ListSteps :many
-SELECT DISTINCT ON (node_id) node_id, status, branch, output, error, started_at, finished_at
-FROM step_executions
-WHERE workspace_id = $1 AND run_id = $2
-ORDER BY node_id, redrive DESC;
+SELECT s.node_id, s.status, s.branch, s.output, s.error, s.started_at, s.finished_at
+FROM step_executions s
+WHERE s.workspace_id = $1 AND s.run_id = $2
+  AND s.redrive = coalesce((SELECT max(j.redrive) FROM jobs j
+                            WHERE j.workspace_id = s.workspace_id AND j.run_id = s.run_id AND j.node_id = s.node_id), 0);
 
 -- name: InsertStep :exec
 INSERT INTO step_executions (workspace_id, run_id, node_id, redrive, status, branch, output, error, started_at, finished_at)

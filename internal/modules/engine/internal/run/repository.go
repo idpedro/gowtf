@@ -61,9 +61,6 @@ func (repository) get(ctx context.Context, db store.DBTX, workspaceID, id string
 		FinishedAt: derefTime(row.FinishedAt),
 	}
 	for _, s := range steps {
-		if supersededByRedrive := state.Awaits(s.NodeID); supersededByRedrive {
-			continue
-		}
 		step := kernel.StepResult{
 			NodeID:   s.NodeID,
 			Status:   kernel.StepStatus(s.Status),
@@ -176,15 +173,15 @@ func (repository) claim(ctx context.Context, db store.DBTX, limit int, lease tim
 	return jobs, nil
 }
 
-func (repository) deadJob(ctx context.Context, db store.DBTX, workspaceID, runID string) (Job, error) {
+func (repository) deadJob(ctx context.Context, db store.DBTX, workspaceID, runID string) (Job, bool, error) {
 	r, err := store.New(db).GetDeadJob(ctx, store.GetDeadJobParams{WorkspaceID: workspaceID, RunID: runID})
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
-		return Job{}, nil
+		return Job{}, false, nil
 	case err != nil:
-		return Job{}, fmt.Errorf("find the dead job of run %s: %w", runID, err)
+		return Job{}, false, fmt.Errorf("find the dead job of run %s: %w", runID, err)
 	}
-	return Job{ID: r.ID, WorkspaceID: workspaceID, RunID: runID, NodeID: deref(r.NodeID)}, nil
+	return Job{ID: r.ID, WorkspaceID: workspaceID, RunID: runID, NodeID: deref(r.NodeID)}, true, nil
 }
 
 func (repository) redrive(ctx context.Context, db store.DBTX, j Job) error {

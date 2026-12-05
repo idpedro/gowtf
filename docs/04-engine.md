@@ -161,7 +161,7 @@ type Job struct {
 - O job de início é o único sem `node_id`. O worker carrega a run e a versão, chama o `Advance` com um resultado vazio e grava o que ele devolveu.
 - **A versão vem do `workflows`** pela facade, filtrada pelo workspace do job, e vira `kernel.Graph` com o `plugins.Prepare`. Como a versão é imutável, o grafo preparado fica em cache no worker, sem invalidação.
 - **Versão que não roda falha a execução.** Se a versão não existe no workspace ou o `Prepare` recusa a config, o worker falha a run com o motivo (`RunState.Abort`) em vez de deixar o job voltar à fila para sempre. Erro de infraestrutura (banco fora) não falha a run: o worker devolve o job à fila, e outro claim tenta de novo ([O job que derruba o worker](#o-job-que-derruba-o-worker)).
-- **Um passo por nó em cada redrive:** `step_executions` tem chave `(run_id, node_id, redrive)`, e a leitura da run pega o passo mais recente de cada nó. O commit grava só os passos que o `Advance` acrescentou ao estado carregado; o passo do nó do job leva o `redrive` do job, e os outros (compute e fim, que rodam pela primeira vez) levam 0.
+- **Um passo por nó em cada redrive:** `step_executions` tem chave `(run_id, node_id, redrive)`, e a leitura da run pega o passo da série atual de cada nó (o `redrive` do job do nó; [O histórico de passos com redrive](#o-histórico-de-passos-com-redrive)). O commit grava só os passos que o `Advance` acrescentou ao estado carregado; o passo do nó do job leva o `redrive` do job, e os outros (compute e fim, que rodam pela primeira vez) levam 0.
 
 ### Ciclo de um passo
 
@@ -481,7 +481,7 @@ O serviço de e-mail fica fora do ar por duas horas, e trezentas execuções de 
 gowtf redrive --workspace acme <run-id>
 ```
 
-O comando só precisa do banco (abre o pool do `engine`, sem worker) e chama `Module.Redrive(ctx, workspaceID, runID)`, que devolve o nó reaberto. A tela do admin, quando chegar, chama a mesma função.
+O comando só precisa do banco: abre o pool do `engine`, sem worker, e chama `Operator.Redrive(ctx, workspaceID, runID)`, que devolve o nó reaberto. O `engine.Operator` é a superfície das operações de operador, construída só com o pool e o logger (`engine.NewOperator`); ele não tem `RunWorkers`, então o CLI não consegue montar um runtime pela metade ([Módulos](conventions/modules.md#operações-de-operador)). A tela do admin, quando chegar, chama a mesma função.
 
 ### O que reabre
 
@@ -497,7 +497,7 @@ Só reabre uma run `failed` cujo job do nó que falhou está na **dead letter**.
 | Resultado que o banco recusa | `done` | Não |
 | Versão que não roda | `done` | Não: a run falhou sem passo |
 
-**O erro definitivo não reabre.** Um 400, um 404 ou um endereço inválido dizem que a chamada, como está configurada, nunca vai dar certo, e a versão do workflow é imutável: o redrive repetiria a mesma config e o mesmo erro. É o "erro de configuração" que fica de fora. O caminho é publicar uma versão corrigida e disparar de novo. O resultado recusado pelo banco é igual: repetir dá o mesmo dado. Se aparecer um erro definitivo que se resolve fora da engine (uma credencial trocada num cofre, por exemplo), a regra muda aqui, e o executor passa a devolver esse caso como passageiro.
+**O erro definitivo não reabre.** Um erro definitivo (`nodes.Permanent`: um 400, um 404, um endereço inválido) pode não se resolver sem mudar a configuração do nó, e a versão do workflow é imutável: nesse caso o redrive repetiria a mesma config e o mesmo erro. Há casos em que o lado remoto resolve sozinho, como um certificado TLS expirado que foi renovado ou uma rota que passou a existir; neles, o caminho hoje é reenviar o evento ou publicar uma versão nova e disparar de novo. O redrive cobre só o que a engine desistiu de repetir: tentativas esgotadas, efeito incerto e limite de crashes. O resultado recusado pelo banco também fica de fora, porque repetir dá o mesmo dado.
 
 O job é a fonte da decisão: `dead` é o que pode reabrir. Por isso o efeito incerto num nó `Fail` passou a enterrar o job (`Bury`) em vez de fechá-lo (`done`); a run, o passo falho e as tentativas ficam como antes, e só o status do job muda.
 
@@ -506,9 +506,12 @@ O job é a fonte da decisão: `dead` é o que pode reabrir. Por isso o efeito in
 Uma transação, com tudo validado antes da primeira escrita:
 
 1. Lê a run (filtrada pelo workspace; outro workspace e id inexistente dão `ErrRunNotFound`) e o job `dead` dela.
-2. O kernel decide: `RunState.Reopen(nodeID)` só reabre run `failed` que tem o passo daquele nó falho. O passo falho é a estrutura que diz qual nó causou a falha; o texto do `Failure` não é lido. Run que não falhou dá `ErrRunNotFailed`; run que falhou de outro jeito, ou sem job na dead letter, dá `ErrNotRedrivable`. O estado reaberto volta a `running`, esperando o nó, sem o `Failure`, sem o `FinishedAt` e sem o passo falho no mapa `Steps`.
-3. Grava a run reaberta com `UPDATE ... WHERE status = 'failed'`.
-4. Devolve o job a `pending`, para agora, com `WHERE status = 'dead'`: `attempt = 1`, `released = 0`, `redrive + 1` e `redrive_token = lease_token`.
+2. Sem job na dead letter, recusa: run que não falhou dá `ErrRunNotFailed`, e run `failed` sem job `dead` (erro definitivo, resultado recusado, versão que não roda) dá `ErrNotRedrivable`. A busca do job devolve se achou (`deadJob` → `(Job, bool, error)`), e o "não achou" vira `run.ErrNotDead`, sem depender de o kernel recusar um nó vazio.
+3. O kernel decide: `RunState.Reopen(nodeID)` só reabre run `failed` que tem o passo daquele nó falho. O passo falho é a estrutura que diz qual nó causou a falha; o texto do `Failure` não é lido. Run que não falhou dá `ErrRunNotFailed`; run que falhou em outro nó dá `ErrNotRedrivable`. O estado reaberto volta a `running`, esperando o nó, sem o `Failure`, sem o `FinishedAt` e sem o passo falho no mapa `Steps`.
+4. Grava a run reaberta com `UPDATE ... WHERE status = 'failed'`.
+5. Devolve o job a `pending`, para agora, com `WHERE status = 'dead'`: `attempt = 1`, `released = 0`, `last_error` vazio, `redrive + 1` e `redrive_token = lease_token`. O `last_error` é da série anterior; o da série nova chega com o primeiro erro dela.
+
+**Uma run tem no máximo um job `dead`.** Só o job do nó que a run espera chega à dead letter (o de um nó que a run não espera termina sem rodar), e a run falha na mesma transação, então nenhum outro job dela anda depois disso. O índice único parcial `jobs_one_dead_per_run (run_id) WHERE status = 'dead'` impõe isso, e o `GetDeadJob :one` depende dele. Um `Bury` que o violasse receberia o erro do banco e devolveria o job à fila, em vez de criar uma segunda entrada ambígua. Com os ramos paralelos (M5), dois ramos podem desistir na mesma run, e o índice e o redrive precisam ser revistos juntos.
 
 **Dois redrives ao mesmo tempo disputam a linha da run.** Os dois leem a run `failed`, e o segundo `UPDATE` espera o primeiro confirmar; o Postgres reavalia o `WHERE` com a linha nova, que já está `running`, e o segundo recebe zero linhas e `ErrRunNotFailed`. O `WHERE status = 'dead'` do job é a segunda barreira.
 
@@ -520,15 +523,27 @@ O redrive reusa o job em vez de criar outro, porque o `lease_token` não pode vo
 - **Limite de crashes:** `claims sem resultado = (lease_token − redrive_token) − released − tentativas com resultado desde o redrive`. Sem o `redrive_token`, um job enterrado pelo limite seria enterrado de novo no primeiro claim, sem rodar.
 - **Efeito incerto:** o `Job.Uncertain` só olha as tentativas do redrive atual. Sem isso, o nó `Fail` falharia de novo com "uncertain effect" sem chamar o executor.
 
+Zerar a conta não desliga a proteção: a série nova conta e detecta como a primeira. Um crash depois do redrive deixa a tentativa da série nova aberta, e o claim seguinte a fecha como `uncertain`; num nó `Fail`, o passo volta a falhar com "uncertain effect" sem chamar o executor, e o job volta à dead letter. Mais `CrashLimit` crashes depois do redrive enterram o job de novo.
+
 Cada tentativa guarda o `redrive` do job em que começou: 0 é a série automática, e de 1 em diante é uma **reexecução manual**. A timeline (HI-1) lê daí.
 
 ### O histórico de passos com redrive
 
-Antes do redrive, `step_executions` tinha um passo por nó e só recebia inserções. Depois dele, o nó tem o passo falho e o passo da série nova. A decisão foi aceitar mais de um passo por nó: a coluna `redrive` entrou na chave (`run_id, node_id, redrive`), o passo da série nova entra numa linha nova, e a leitura do estado pega o mais recente de cada nó. A tabela continua só com inserções, e a falha continua no histórico.
+Antes do redrive, `step_executions` tinha um passo por nó e só recebia inserções. Depois dele, o nó tem o passo falho e o passo da série nova. A decisão foi aceitar mais de um passo por nó: a coluna `redrive` entrou na chave (`run_id, node_id, redrive`), o passo da série nova entra numa linha nova, e a leitura do estado pega o passo da série atual de cada nó. A tabela continua só com inserções, e a falha continua no histórico.
 
 A alternativa, guardar só o resultado final e deixar a falha apenas como tentativa, obrigaria a apagar ou a deixar de gravar o passo falho que os retries e o efeito incerto já gravam, e a falha sumiria do `step_executions`.
 
-Enquanto a run reaberta espera o nó, o passo falho dele é o mais recente, mas não vale mais: a leitura descarta o passo do nó que a run está esperando. Num grafo sem ciclos, um nó esperado ainda não tem resultado, então esse passo só pode ser de antes do redrive.
+**Vale o passo da série atual.** A série de um nó é o `redrive` do job dele, e a leitura do estado (`ListSteps`) só traz o passo cujo `redrive` é o do job do nó; um nó sem job (compute, fim, que rodam dentro do `Advance`) só tem a série 0. Assim, enquanto a run reaberta espera o nó, o passo falho da série antiga não aparece, e o estado lido bate com o que o `Reopen` montou.
+
+A regra fica na query, e não no kernel ou no repositório, porque a série é um dado da tabela `jobs`: o kernel não conhece jobs, e um filtro em Go sobre o estado (a versão anterior descartava o passo do nó que a run espera) não cobre a run que sai do `running` sem passo novo. O caso concreto é a run reaberta que aborta enquanto espera o nó, por exemplo porque um deploy tirou o tipo do nó do registro e a versão não roda mais: ela termina `failed` com o motivo da versão, sem passo do nó. Com o filtro pelo `current_node`, o passo falho da série antiga voltaria a aparecer como se fosse a causa; com o filtro pela série, ele fica só no histórico.
+
+**Reverter a migration.** O down da `00005_add_redrive` recusa (`RAISE EXCEPTION`) enquanto existir passo, job ou tentativa com `redrive > 0`: sem a coluna, os passos de séries diferentes do mesmo nó colidiriam na chave antiga, e as tentativas das séries se misturariam na conta. Sem dado de redrive, o down reverte limpo.
+
+### Riscos que a pessoa assume
+
+- **Worker vivo no meio do effect.** Um worker congelado (pausa longa do processo, rede presa) pode estar vivo, no meio do effect, quando a pessoa reabre a run. O fencing protege o estado: o resultado dele volta com `ErrLeaseLost` e não é gravado. O effect, porém, pode acontecer duas vezes, uma pelo worker antigo e outra pela série nova. Esse é o risco da decisão humana: quem reabre afirma que o efeito pode ser repetido.
+- **Mesma chave de idempotência.** A série nova manda a mesma chave (`run_id:node_id`). É de propósito: no efeito incerto, o destino que reconhece a chave descarta a repetição, e é isso que torna o redrive seguro nesse caso. O efeito colateral é que um destino que guarda a resposta de erro por chave devolveria a falha antiga para a série nova; nesse destino, o redrive não resolve sem trocar a chave, e trocar a chave fica fora do redrive.
+- **Um único nó esperado (M5).** O `Reopen` e a leitura pela série assumem um único `Current` e no máximo um job `dead` por run. Os ramos paralelos (M5) quebram as duas coisas e precisam rever o redrive.
 
 ### Fora do redrive
 

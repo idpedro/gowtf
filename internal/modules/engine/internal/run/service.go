@@ -14,7 +14,7 @@ import (
 	"github.com/idpedro/gowtf/internal/modules/engine/internal/kernel"
 )
 
-var ErrNoWorkspace = errors.New("run needs a workspace")
+var ErrNoWorkspace = errors.New("run: a run needs a workspace")
 
 type Store struct {
 	db   *pgxpool.Pool
@@ -104,9 +104,14 @@ func (s *Store) Redrive(ctx context.Context, workspaceID, runID string) (string,
 		if err != nil {
 			return err
 		}
-		dead, err := s.repo.deadJob(ctx, tx, workspaceID, runID)
-		if err != nil {
+		dead, found, err := s.repo.deadJob(ctx, tx, workspaceID, runID)
+		switch {
+		case err != nil:
 			return err
+		case !found && r.State.Status != kernel.RunFailed:
+			return kernel.ErrNotFailed
+		case !found:
+			return ErrNotDead
 		}
 		reopened, err := r.State.Reopen(dead.NodeID)
 		if err != nil {

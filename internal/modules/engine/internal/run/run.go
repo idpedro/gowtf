@@ -8,9 +8,9 @@ import (
 )
 
 var (
-	ErrNotFound  = errors.New("run not found")
-	ErrLeaseLost = errors.New("lease lost: another worker owns this job")
-	ErrNotDead   = errors.New("job is not in the dead letter")
+	ErrNotFound  = errors.New("run: not found")
+	ErrLeaseLost = errors.New("run: lease lost: another worker owns this job")
+	ErrNotDead   = errors.New("run: the run has no job in the dead letter")
 )
 
 type RejectedError struct {

@@ -35,17 +35,13 @@ func parseRedrive(args []string) (redriveArgs, error) {
 	return redriveArgs{workspaceID: *workspace, runID: fs.Arg(0)}, nil
 }
 
-func runRedrive(ctx context.Context, cfg config.Config, log *slog.Logger, args []string, out io.Writer) error {
-	a, err := parseRedrive(args)
-	if err != nil {
-		return err
-	}
+func runRedrive(ctx context.Context, cfg config.Config, log *slog.Logger, a redriveArgs, out io.Writer) error {
 	pool, err := database.Open(ctx, database.Options{URL: cfg.DatabaseURL, Schema: engine.Schema, MaxConns: 1})
 	if err != nil {
 		return err
 	}
 	defer pool.Close()
-	return redrive(ctx, engine.New(engine.Deps{DB: pool, Logger: logx.ForModule(log, engine.Schema)}), a, out)
+	return redrive(ctx, engine.NewOperator(engine.OperatorDeps{DB: pool, Logger: logx.ForModule(log, engine.Schema)}), a, out)
 }
 
 func redrive(ctx context.Context, r redriver, a redriveArgs, out io.Writer) error {

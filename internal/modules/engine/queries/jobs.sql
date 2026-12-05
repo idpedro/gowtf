@@ -64,6 +64,7 @@ SET status        = 'pending',
     locked_until  = NULL,
     attempt       = 1,
     released      = 0,
+    last_error    = NULL,
     redrive       = redrive + 1,
     redrive_token = lease_token
 WHERE id = sqlc.arg(id) AND workspace_id = sqlc.arg(workspace_id) AND status = 'dead';

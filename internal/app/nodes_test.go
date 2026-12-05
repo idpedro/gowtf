@@ -87,7 +87,7 @@ func TestOnlyTheWorkerWarnsThatPrivateNetworksAreAllowed(t *testing.T) {
 			log := slog.New(slog.NewTextHandler(&logs, nil))
 			cfg := config.Config{DatabaseURL: "://unreachable", NodesHTTPAllowPrivateNetworks: tt.allow}
 
-			if err := Run(t.Context(), tt.role, nil, cfg, log, io.Discard); err == nil {
+			if err := Run(t.Context(), Command{Role: tt.role}, cfg, log, io.Discard); err == nil {
 				t.Fatal("want the run to stop at the database")
 			}
 

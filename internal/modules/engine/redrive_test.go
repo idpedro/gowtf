@@ -11,6 +11,8 @@ import (
 	"github.com/idpedro/gowtf/internal/modules/engine/internal/run"
 	"github.com/idpedro/gowtf/internal/modules/engine/internal/worker"
 	"github.com/idpedro/gowtf/internal/modules/nodes"
+	"github.com/idpedro/gowtf/internal/modules/nodes/end"
+	"github.com/idpedro/gowtf/internal/modules/nodes/trigger"
 	"github.com/idpedro/gowtf/internal/modules/workflows"
 )
 
@@ -52,7 +54,7 @@ func (h harness) exhaust(t *testing.T, fx *effect, workspaceID, runID string) ru
 
 func (h harness) redrive(t *testing.T, workspaceID, runID string) {
 	t.Helper()
-	node, err := h.engine.Redrive(t.Context(), workspaceID, runID)
+	node, err := h.operator.Redrive(t.Context(), workspaceID, runID)
 	if err != nil || node != "notify" {
 		t.Fatalf("redrive = %q, %v; want notify", node, err)
 	}
@@ -296,7 +298,7 @@ func TestOnlyARunThatGaveUpOnAStepCanBeRedriven(t *testing.T) {
 			h, workspaceID, runID := tt.prepare(t)
 			before := h.snapshot(t)
 
-			node, err := h.engine.Redrive(t.Context(), workspaceID, runID)
+			node, err := h.operator.Redrive(t.Context(), workspaceID, runID)
 			if !errors.Is(err, tt.want) || node != "" {
 				t.Errorf("redrive = %q, %v; want %v", node, err, tt.want)
 			}
@@ -343,7 +345,7 @@ func TestTwoRedrivesAtTheSameTimeReopenTheRunOnce(t *testing.T) {
 	results := make(chan error, 2)
 	for range 2 {
 		go func() {
-			_, err := h.engine.Redrive(ctx, "ws-a", id)
+			_, err := h.operator.Redrive(ctx, "ws-a", id)
 			results <- err
 		}()
 	}
@@ -370,6 +372,104 @@ func TestTwoRedrivesAtTheSameTimeReopenTheRunOnce(t *testing.T) {
 	fx.next(t).release <- nil
 	if r := h.finished(t, "ws-a", id); r.State.Status != kernel.RunCompleted {
 		t.Fatalf("run = %+v, want completed", r.State)
+	}
+	time.Sleep(50 * time.Millisecond)
+	fx.noMoreCalls(t)
+}
+
+func TestARedrivenEffectThatMustNotRunTwiceFailsAgainWhenItsWorkerDiesAgain(t *testing.T) {
+	fx := newEffect()
+	h := setupWith(t, fx)
+	version := h.publishEffect(t, "ws-a", notifyOnceSpec.Type, "ops")
+	h.dyingWorker(t, "crashing", 8)
+	id := h.start(t, "ws-a", version, `{}`)
+	h.crash(t, fx)
+	if r := h.finished(t, "ws-a", id); r.State.Steps["notify"].Error == nil || r.State.Steps["notify"].Error.Message != worker.UncertainEffect {
+		t.Fatalf("run = %+v, want failed as an uncertain effect", r.State)
+	}
+
+	h.redrive(t, "ws-a", id)
+	h.crash(t, fx)
+	r := h.finished(t, "ws-a", id)
+
+	if step := r.State.Steps["notify"]; r.State.Status != kernel.RunFailed || step.Error == nil || step.Error.Message != worker.UncertainEffect {
+		t.Fatalf("run = %+v, want failed again as an uncertain effect", r.State)
+	}
+	if j := h.notifyJob(t, id); j.status != "dead" || j.lastError == nil || *j.lastError != worker.UncertainEffect {
+		t.Errorf("notify job = %+v, want dead again with the uncertain effect", j)
+	}
+	got := h.attempts(t, id)
+	if len(got) != 2 || got[1].outcome != "uncertain" || got[1].redrive != 1 {
+		t.Errorf("attempts = %+v, want the attempt of the redrive closed as uncertain", got)
+	}
+	time.Sleep(50 * time.Millisecond)
+	fx.noMoreCalls(t)
+}
+
+func TestARedrivenJobThatKeepsCrashingTheWorkerIsBuriedAgainAfterTheCrashLimit(t *testing.T) {
+	fx := newEffect()
+	h := setupWith(t, fx)
+	version := h.publishNotify(t, "ws-a", "ops")
+	h.dyingWorker(t, "crashing", 16)
+	id := h.start(t, "ws-a", version, `{}`)
+	limit := h.engine.workerOpts.CrashLimit
+	for range limit {
+		h.crash(t, fx)
+	}
+	h.finished(t, "ws-a", id)
+
+	h.redrive(t, "ws-a", id)
+	for range limit {
+		h.crash(t, fx)
+	}
+	r := h.finished(t, "ws-a", id)
+
+	reason := worker.CrashReason(run.Job{NodeID: "notify"}, int64(limit+1))
+	if step := r.State.Steps["notify"]; r.State.Status != kernel.RunFailed || step.Error == nil || step.Error.Message != reason {
+		t.Fatalf("run = %+v, want failed again by the crash limit with %q", r.State, reason)
+	}
+	if j := h.notifyJob(t, id); j.status != "dead" || j.lastError == nil || *j.lastError != reason {
+		t.Errorf("notify job = %+v, want dead again with %q", j, reason)
+	}
+	if n := h.count(t, "SELECT count(*) FROM step_attempts WHERE run_id = $1 AND redrive = 1 AND outcome = 'uncertain'", id); n != limit {
+		t.Errorf("uncertain attempts of the redrive = %d, want %d", n, limit)
+	}
+	time.Sleep(50 * time.Millisecond)
+	fx.noMoreCalls(t)
+}
+
+func TestAReopenedRunThatAbortsDoesNotShowTheFailedStepOfTheOldSeries(t *testing.T) {
+	fx := newEffect()
+	h := setupWith(t, fx)
+	version := h.publishNotify(t, "ws-a", "ops")
+	w := h.stoppableWorker(t, h.engine.runs, time.Second)
+	id := h.start(t, "ws-a", version, `{}`)
+	gaveUp := h.exhaust(t, fx, "ws-a", id)
+	w.signal()
+	w.stopped(t, 5*time.Second)
+
+	h.redrive(t, "ws-a", id)
+	withoutNotify := nodes.NewRegistry()
+	withoutNotify.RegisterTrigger(trigger.Spec)
+	withoutNotify.RegisterEnd(end.Spec)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- worker.New(h.engine.runs, h.engine.versions, withoutNotify, h.engine.log, h.engine.workerOpts).Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("worker: %v", err)
+		}
+	})
+	r := h.finished(t, "ws-a", id)
+
+	if r.State.Status != kernel.RunFailed || r.State.Failure == "" || r.State.Failure == gaveUp.State.Failure {
+		t.Fatalf("run = %+v, want failed because the version cannot run anymore", r.State)
+	}
+	if step, ok := r.State.Steps["notify"]; ok {
+		t.Errorf("notify step = %+v, want none: the failed step belongs to the series before the redrive", step)
 	}
 	time.Sleep(50 * time.Millisecond)
 	fx.noMoreCalls(t)

@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	lease   = 30 * time.Second
-	version = "00000000-0000-0000-0000-0000000000aa"
+	uniqueViolation = "23505"
+	lease           = 30 * time.Second
+	version         = "00000000-0000-0000-0000-0000000000aa"
 )
 
 var trigger = json.RawMessage(`{"data":{"amount":150}}`)
@@ -1027,6 +1028,9 @@ func TestRedriveReopensTheRunAndReturnsTheDeadJobToTheQueueForANewSeries(t *test
 	if j.status != "pending" || j.attempt != 1 || j.released != 0 || j.token != buried.LeaseToken || j.waitsMs > 0 {
 		t.Errorf("job = %+v, want pending now on attempt 1, never released, with its lease token", j)
 	}
+	if j.lastError != nil {
+		t.Errorf("job last error = %q, want none: the error belongs to the series before the redrive", *j.lastError)
+	}
 	r, err := s.Load(t.Context(), "ws-a", id)
 	if err != nil {
 		t.Fatal(err)
@@ -1112,5 +1116,40 @@ func TestRedriveIsScopedToTheWorkspace(t *testing.T) {
 	}
 	if j := jobOf(t, db, buried.ID); j.status != "dead" {
 		t.Errorf("job = %+v, want it still dead", j)
+	}
+}
+
+func TestRedriveOfAFailedRunWithoutAJobInTheDeadLetterSaysSo(t *testing.T) {
+	s, db := setup(t)
+	id, job := effectJob(t, s, "ws-a")
+	if err := s.StartAttempt(t.Context(), job, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.Load(t.Context(), "ws-a", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Commit(t.Context(), job, r.State, failedNotify(r.State), nil); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	if _, err := s.Redrive(t.Context(), "ws-a", id); !errors.Is(err, run.ErrNotDead) {
+		t.Errorf("redrive of a run whose job is done: err = %v, want ErrNotDead", err)
+	}
+	if j := jobOf(t, db, job.ID); j.status != "done" {
+		t.Errorf("job = %+v, want it still done", j)
+	}
+	if r, _ := s.Load(t.Context(), "ws-a", id); r.State.Status != kernel.RunFailed {
+		t.Errorf("run = %+v, want it still failed", r.State)
+	}
+}
+
+func TestARunHasAtMostOneJobInTheDeadLetter(t *testing.T) {
+	_, db, id, _ := deadNotify(t)
+
+	_, err := db.Exec(t.Context(), "UPDATE jobs SET status = 'dead' WHERE run_id = $1 AND node_id IS NULL", id)
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != uniqueViolation {
+		t.Fatalf("a second dead job in the run: err = %v, want a unique violation", err)
 	}
 }

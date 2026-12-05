@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/idpedro/gowtf/internal/modules/engine"
-	"github.com/idpedro/gowtf/internal/platform/config"
 )
 
 type fakeRedriver struct {
@@ -86,10 +85,36 @@ func TestRedriveNeedsAWorkspaceAndOneRunID(t *testing.T) {
 	}
 }
 
-func TestOnlyRedriveTakesArguments(t *testing.T) {
+func TestParseRefusesAnUnknownRoleAndArgumentsARoleDoesNotTake(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want error
+	}{
+		{"nothing", nil, ErrUsage},
+		{"unknown role", []string{"nope"}, ErrUnknownRole},
+		{"api with an argument", []string{"api", "extra"}, ErrUsage},
+		{"worker with an argument", []string{"worker", "extra"}, ErrUsage},
+		{"migrate with an argument", []string{"migrate", "extra"}, ErrUsage},
+		{"redrive without a run id", []string{"redrive", "--workspace", "acme"}, ErrUsage},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := Parse(tt.args); !errors.Is(err, tt.want) {
+				t.Errorf("parse %q: err = %v, want %v", tt.args, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseReadsTheRoleAndTheRedriveArguments(t *testing.T) {
 	for _, role := range []string{"api", "worker", "migrate"} {
-		if err := Run(t.Context(), role, []string{"extra"}, config.Config{}, nil, nil); !errors.Is(err, ErrUsage) {
-			t.Errorf("%s with an argument: err = %v, want ErrUsage", role, err)
+		if c, err := Parse([]string{role}); err != nil || c.Role != role {
+			t.Errorf("parse %s = %+v, %v", role, c, err)
 		}
+	}
+	c, err := Parse([]string{"redrive", "--workspace", "acme", "run-1"})
+	if err != nil || c.Role != "redrive" || c.redrive != (redriveArgs{workspaceID: "acme", runID: "run-1"}) {
+		t.Errorf("parse redrive = %+v, %v; want run-1 in acme", c, err)
 	}
 }

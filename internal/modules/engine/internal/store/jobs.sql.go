@@ -193,6 +193,7 @@ SET status        = 'pending',
     locked_until  = NULL,
     attempt       = 1,
     released      = 0,
+    last_error    = NULL,
     redrive       = redrive + 1,
     redrive_token = lease_token
 WHERE id = $1 AND workspace_id = $2 AND status = 'dead'

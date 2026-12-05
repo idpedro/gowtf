@@ -105,11 +105,44 @@ func (m *modules) close() {
 	}
 }
 
-func Run(ctx context.Context, role string, args []string, cfg config.Config, log *slog.Logger, out io.Writer) error {
-	if role != "redrive" && len(args) > 0 {
-		return fmt.Errorf("%w: %s takes no arguments", ErrUsage, role)
+var (
+	ErrUnknownRole = errors.New("app: unknown role")
+	ErrUsage       = errors.New("app: invalid arguments")
+)
+
+type Command struct {
+	Role    string
+	redrive redriveArgs
+}
+
+func Parse(args []string) (Command, error) {
+	if len(args) == 0 {
+		return Command{}, fmt.Errorf("%w: no role", ErrUsage)
 	}
-	switch role {
+	c := Command{Role: args[0]}
+	switch c.Role {
+	case "api", "worker", "migrate":
+		if len(args) > 1 {
+			return Command{}, fmt.Errorf("%w: %s takes no arguments", ErrUsage, c.Role)
+		}
+	case "redrive":
+		a, err := parseRedrive(args[1:])
+		if err != nil {
+			return Command{}, err
+		}
+		c.redrive = a
+	default:
+		return Command{}, fmt.Errorf("%w: %q", ErrUnknownRole, c.Role)
+	}
+	return c, nil
+}
+
+func (c Command) RunsUntilStopped() bool {
+	return c.Role == "api" || c.Role == "worker"
+}
+
+func Run(ctx context.Context, c Command, cfg config.Config, log *slog.Logger, out io.Writer) error {
+	switch c.Role {
 	case "api":
 		return runAPI(ctx, cfg, log)
 	case "worker":
@@ -117,13 +150,8 @@ func Run(ctx context.Context, role string, args []string, cfg config.Config, log
 	case "migrate":
 		return runMigrate(ctx, cfg, log)
 	case "redrive":
-		return runRedrive(ctx, cfg, log, args, out)
+		return runRedrive(ctx, cfg, log, c.redrive, out)
 	default:
-		return fmt.Errorf("%w: %q", ErrUnknownRole, role)
+		return fmt.Errorf("%w: %q", ErrUnknownRole, c.Role)
 	}
 }
-
-var (
-	ErrUnknownRole = errors.New("unknown role")
-	ErrUsage       = errors.New("usage")
-)

@@ -43,7 +43,15 @@ O pacote raiz é tudo que outro módulo enxerga. Ele tem duas partes com donos d
   ```
 
   Isso mantém o teste do consumidor sem dependência do outro módulo: um fake de três linhas basta.
-- `module.go` expõe `Schema`, `Migrations()`, `Deps`, `New(Deps) *Module`, `Health(ctx)`, `Routes(*http.ServeMux)` e, quando existir, `Facade()`. O `internal/app` é o único que chama `New`.
+- `module.go` expõe `Schema`, `Migrations()`, `Deps`, `New(Deps) *Module`, `Health(ctx)`, `Routes(*http.ServeMux)` e, quando existir, `Facade()`. O `internal/app` é o único que chama `New` (e o construtor de [operações de operador](#operações-de-operador), quando o módulo tiver).
+
+## Operações de operador
+
+Uma operação que uma pessoa pede pelo CLI (como o `gowtf redrive`) mora num tipo próprio no pacote raiz do módulo, com o construtor dele: `engine.Operator`, `engine.NewOperator(engine.OperatorDeps{DB, Logger})`. As `Deps` dele têm só o que as operações usam, e o tipo só tem os métodos de operador. O `internal/app` constrói o operador num comando próprio (`internal/app/<comando>.go`), que valida os argumentos antes de ler o ambiente.
+
+- **Por que não o `Module`:** o `Module` é o runtime completo (workers, rotas), e a construção dele exige as facades de que o runtime precisa (o `engine` precisa de `Nodes` e `Versions`). Montá-lo pela metade para um comando deixaria `RunWorkers` à mão com dependências nulas; abrir todos os pools e facades só para uma transação é custo sem uso. Com um tipo separado, o uso errado não compila.
+- **Pool de uma conexão:** um comando que faz uma transação e termina abre o pool do módulo com `MaxConns: 1`, em vez do `DB_MAX_CONNS_PER_MODULE`. Um comando que fizer trabalho concorrente ou em lote abre o que precisar.
+- Quando uma tela do admin chamar a mesma operação, a rota do módulo usa o mesmo tipo, construído com o pool do módulo; a regra continua num lugar só.
 
 ## Dependências entre módulos
 
