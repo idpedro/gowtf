@@ -92,6 +92,7 @@ Um `.env` na raiz alimenta o Docker Compose, o Taskfile e o admin. Pelo `task`, 
 | `WORKER_CONCURRENCY` | `4` | Passos em paralelo por worker |
 | `WORKER_BATCH_SIZE` | `10` | Máximo de jobs por claim; o claim nunca pega mais que as vagas livres |
 | `SHUTDOWN_TIMEOUT` | `25s` | Prazo para a API e o worker terminarem o que estão fazendo depois de um SIGTERM; abaixo dos 30s do Kubernetes |
+| `NODES_HTTP_ALLOW_PRIVATE_NETWORKS` | `false` | `true` deixa o nó `http` chamar loopback, redes privadas e link-local (um serviço em `localhost`). Só para dev: em produção, um workflow alcançaria a rede interna (SSRF) |
 | `PG_PORT` | `56432` | Porta do Postgres no host (Compose) |
 | `MAILPIT_SMTP_PORT` / `MAILPIT_WEB_PORT` | `51025` / `58025` | Portas do Mailpit no host (Compose) |
 | `GOWTF_API_URL` | `http://127.0.0.1:8080` | Para onde o admin encaminha `/api` em dev |

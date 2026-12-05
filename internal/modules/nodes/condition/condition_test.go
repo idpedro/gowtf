@@ -79,8 +79,8 @@ func TestCheck(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := check(t, tt.cfg, run)
 			if tt.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-					t.Fatalf("err = %v, want it to mention %q", err, tt.wantErr)
+				if err == nil || !strings.HasPrefix(err.Error(), "condition: ") || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("err = %v, want it to start with the package and mention %q", err, tt.wantErr)
 				}
 				return
 			}
@@ -119,14 +119,14 @@ func TestParseRejects(t *testing.T) {
 		{name: "exists with a value", cfg: `{"path":"trigger","op":"exists","value":true}`, wantErr: "exists takes no value"},
 		{name: "ordering against a string", cfg: `{"path":"trigger.data.amount","op":"gt","value":"100"}`, wantErr: "gt compares numbers"},
 		{name: "in without a list", cfg: `{"path":"trigger.data.country","op":"in","value":"BR"}`, wantErr: "in needs a list"},
-		{name: "error deep in the tree points at it", cfg: `{"and":[{"path":"trigger","op":"exists"},{"or":[{"path":"trigger","op":"nope","value":1}]}]}`, wantErr: `and[1].or[0]: unknown operator "nope"`},
+		{name: "error deep in the tree points at it", cfg: `{"and":[{"path":"trigger","op":"exists"},{"or":[{"path":"trigger","op":"nope","value":1}]}]}`, wantErr: `condition: and[1].or[0]: unknown operator "nope"`},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := condition.Spec.ParseConfig(json.RawMessage(tt.cfg))
-			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Fatalf("err = %v, want it to mention %q", err, tt.wantErr)
+			if err == nil || !strings.HasPrefix(err.Error(), "condition: ") || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("err = %v, want it to start with the package and mention %q", err, tt.wantErr)
 			}
 		})
 	}
@@ -134,14 +134,14 @@ func TestParseRejects(t *testing.T) {
 
 func TestCheckRejectsAnUnparsedConfig(t *testing.T) {
 	_, err := condition.Predicate{}.Check(json.RawMessage(`{"path":"trigger","op":"exists"}`), run)
-	if err == nil {
-		t.Fatal("want an error for a config that did not go through ParseConfig")
+	if err == nil || !strings.HasPrefix(err.Error(), "condition: ") {
+		t.Fatalf("err = %v, want a condition error for a config that did not go through ParseConfig", err)
 	}
 }
 
 func TestCheckRejectsAnInvalidTrigger(t *testing.T) {
 	_, err := check(t, `{"path":"trigger.x","op":"exists"}`, nodes.Run{Trigger: json.RawMessage(`{not json`)})
-	if err == nil {
-		t.Fatal("want an error for an undecodable trigger")
+	if err == nil || !strings.HasPrefix(err.Error(), "condition: ") {
+		t.Fatalf("err = %v, want a condition error for an undecodable trigger", err)
 	}
 }

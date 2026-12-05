@@ -44,9 +44,13 @@ func setup(t *testing.T) harness {
 
 func setupWith(t *testing.T, notify nodes.Executor) harness {
 	t.Helper()
+	return setupNodes(t, registry(notify))
+}
+
+func setupNodes(t *testing.T, reg *nodes.Registry) harness {
+	t.Helper()
 	logs := &logBuffer{}
 	log := slog.New(slog.NewTextHandler(logs, nil))
-	reg := registry(notify)
 	db := databasetest.Schema(t, Migrations())
 	wf := workflows.New(workflows.Deps{DB: databasetest.Schema(t, workflows.Migrations()), Logger: log, Nodes: reg})
 	m := New(Deps{DB: db, Logger: log, Nodes: reg, Versions: wf.Facade()})

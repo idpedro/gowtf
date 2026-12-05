@@ -8,6 +8,7 @@
 - O processo valida no boot, lista **todas** as variáveis inválidas de uma vez, pelo nome da variável, e se recusa a subir.
 - Só o `platform/config` lê o ambiente. O resto recebe um `config.Config`. `config.Load` recebe um mapa, então os testes não mexem no ambiente do processo.
 - Variável específica de um módulo leva o nome dele como prefixo (`ENGINE_LEASE_TTL`).
+- Variável que desliga uma proteção (`NODES_HTTP_ALLOW_PRIVATE_NETWORKS`) tem a proteção ligada como padrão, fica com o valor seguro no `.env.example` e, quando desligada, gera um aviso no log na subida do processo que depende da proteção (o worker, no caso do nó `http`). Quem copia o `.env.example` para um servidor não abre um buraco sem saber, e quem liga a variável vê o aviso no log.
 - Variáveis do admin começam com `GOWTF_` e são lidas pelo `vite.config.ts` a partir da raiz.
 
 ## Infra local

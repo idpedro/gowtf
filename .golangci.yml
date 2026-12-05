@@ -133,6 +133,7 @@ linters:
         compute-nodes:
           files:
             - "**/internal/modules/nodes/**"
+            - "!**/internal/modules/nodes/http/**"
           list-mode: lax
           allow:
             - github.com/idpedro/gowtf/internal/modules/nodes

@@ -130,7 +130,7 @@ func TestCompileRejects(t *testing.T) {
 			edit: func(d *compiler.Definition) {
 				d.Nodes[1] = node("c", "condition", `{"and":[{"path":"trigger","op":"like","value":1}]}`)
 			},
-			wants: []compiler.Problem{{Node: "c", Message: `invalid config: and[0]: unknown operator "like"`}},
+			wants: []compiler.Problem{{Node: "c", Message: `invalid config: condition: and[0]: unknown operator "like"`}},
 		},
 		{
 			name: "no trigger",

@@ -51,7 +51,7 @@ func wire(ctx context.Context, cfg config.Config, log *slog.Logger) (_ *modules,
 		return p, nil
 	}
 
-	registry := nodeRegistry()
+	registry := nodeRegistry(cfg)
 
 	identityDB, err := pool(identity.Schema)
 	if err != nil {
