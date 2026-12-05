@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/mail"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/idpedro/gowtf/internal/modules/nodes"
 )
@@ -34,8 +35,14 @@ const (
 	ConfigReasonWrongType   ConfigReason = "has the wrong JSON type"
 	ConfigReasonRequired    ConfigReason = "is required"
 	ConfigReasonNotAnEmail  ConfigReason = "is not an e-mail address"
-	ConfigReasonLineBreak   ConfigReason = "has a line break or a NUL character"
+	ConfigReasonLineBreak   ConfigReason = "has a line break"
 	ConfigReasonNUL         ConfigReason = "has a NUL character"
+	ConfigReasonTooLong     ConfigReason = "is too long"
+)
+
+const (
+	MaxAddressBytes = 254
+	MaxSubjectRunes = 200
 )
 
 type ConfigError struct {
@@ -75,11 +82,14 @@ func Parse(raw json.RawMessage) (Config, error) {
 	if c.To, err = parseAddress("to", r.To); err != nil {
 		return Config{}, err
 	}
-	switch {
-	case breaksTheHeader(r.Subject):
-		return Config{}, &ConfigError{Field: "subject", Reason: ConfigReasonLineBreak}
+	if err := checkHeader("subject", r.Subject); err != nil {
+		return Config{}, err
+	}
+	switch n := utf8.RuneCountInString(r.Subject); {
 	case strings.TrimSpace(r.Subject) == "":
 		return Config{}, &ConfigError{Field: "subject", Reason: ConfigReasonRequired}
+	case n > MaxSubjectRunes:
+		return Config{}, &ConfigError{Field: "subject", Reason: ConfigReasonTooLong, Detail: fmt.Sprintf("%d characters, want at most %d", n, MaxSubjectRunes)}
 	case strings.ContainsRune(r.Text, 0):
 		return Config{}, &ConfigError{Field: "text", Reason: ConfigReasonNUL}
 	}
@@ -103,11 +113,14 @@ func decode(raw json.RawMessage) (rawConfig, error) {
 }
 
 func parseAddress(field, s string) (*mail.Address, error) {
-	if breaksTheHeader(s) {
-		return nil, &ConfigError{Field: field, Reason: ConfigReasonLineBreak}
+	if err := checkHeader(field, s); err != nil {
+		return nil, err
 	}
-	if strings.TrimSpace(s) == "" {
+	switch {
+	case strings.TrimSpace(s) == "":
 		return nil, &ConfigError{Field: field, Reason: ConfigReasonRequired}
+	case len(s) > MaxAddressBytes:
+		return nil, &ConfigError{Field: field, Reason: ConfigReasonTooLong, Detail: fmt.Sprintf("%d bytes, want at most %d", len(s), MaxAddressBytes)}
 	}
 	a, err := mail.ParseAddress(s)
 	if err != nil {
@@ -116,6 +129,12 @@ func parseAddress(field, s string) (*mail.Address, error) {
 	return a, nil
 }
 
-func breaksTheHeader(s string) bool {
-	return strings.ContainsAny(s, "\r\n\x00")
+func checkHeader(field, s string) error {
+	switch {
+	case strings.ContainsAny(s, "\r\n"):
+		return &ConfigError{Field: field, Reason: ConfigReasonLineBreak}
+	case strings.ContainsRune(s, 0):
+		return &ConfigError{Field: field, Reason: ConfigReasonNUL}
+	}
+	return nil
 }

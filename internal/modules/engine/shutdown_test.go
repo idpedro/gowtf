@@ -20,6 +20,7 @@ type workerQueue interface {
 	Commit(ctx context.Context, job run.Job, before, after kernel.RunState, cmds []kernel.Command) error
 	Retry(ctx context.Context, job run.Job, delay time.Duration, lastError string, failedAt time.Time) error
 	Bury(ctx context.Context, job run.Job, lastError string, before, after kernel.RunState, cmds []kernel.Command) error
+	BuryUncertain(ctx context.Context, job run.Job, lastError, cause string, before, after kernel.RunState, cmds []kernel.Command) error
 }
 
 type stoppable struct {

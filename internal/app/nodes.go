@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"log/slog"
+	"os"
 	"time"
 
 	"github.com/idpedro/gowtf/internal/modules/nodes"
@@ -15,11 +16,12 @@ import (
 )
 
 func nodeRegistry(cfg config.Config) *nodes.Registry {
+	hostname, _ := os.Hostname()
 	r := nodes.NewRegistry()
 	r.RegisterTrigger(trigger.Spec)
 	r.RegisterCompute(condition.Spec, condition.Predicate{})
 	r.RegisterEffect(httpnode.Spec, httpnode.NewExecutor(httpnode.Options{AllowPrivateNetworks: cfg.NodesHTTPAllowPrivateNetworks}))
-	r.RegisterEffect(sendmail.Spec, sendmail.NewExecutor(sendmail.Options{Addr: cfg.NodesSMTPAddr, Now: time.Now}))
+	r.RegisterEffect(sendmail.Spec, sendmail.NewExecutor(sendmail.Options{Addr: cfg.NodesSMTPAddr, Hostname: hostname, Now: time.Now}))
 	r.RegisterEnd(end.Spec)
 	return r
 }

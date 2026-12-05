@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/mail"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -64,11 +66,9 @@ func (h harness) mailJob(t *testing.T, runID string) jobRow {
 }
 
 func messageIDOf(runID string) string {
-	return sendmail.MessageID(runID + ":mail")
+	return sendmail.MessageID(runID+":mail", "loja@exemplo.com")
 }
 
-// diesAfterSending sends the first mail for real and then hangs, as a worker killed between the
-// server accepting the message and the step being recorded. Later calls just send.
 type diesAfterSending struct {
 	send  nodes.Executor
 	sent  chan error
@@ -216,7 +216,7 @@ func TestASendMailStepGivesUpAfterTheAttemptsWhenTheServerIsDown(t *testing.T) {
 	r := h.finished(t, "ws-a", id)
 
 	attempts := h.engine.workerOpts.Retry.MaxAttempts
-	if r.State.Status != kernel.RunFailed || !strings.Contains(r.State.Failure, "gave up after") {
+	if want := fmt.Sprintf(`node "mail" failed: gave up after %d attempts: `, attempts); r.State.Status != kernel.RunFailed || !strings.HasPrefix(r.State.Failure, want) {
 		t.Errorf("run = %+v, want failed after the attempts", r.State)
 	}
 	if j := h.mailJob(t, id); j.status != "dead" || j.attempt != attempts {
@@ -247,7 +247,7 @@ func TestARefusedMailFailsTheRunWithoutARetry(t *testing.T) {
 	}
 }
 
-func TestAMailTheServerMayHaveTakenIsNotSentAgain(t *testing.T) {
+func TestAMailTheServerMayHaveTakenIsNotSentAgainUntilARedrive(t *testing.T) {
 	s := sendmailtest.NewServer(t, sendmailtest.Script{End: sendmailtest.Drop}, sendmailtest.Script{})
 	h := setupSendMail(t, mailer(s.Addr))
 	version := h.mustPublishMail(t, "ws-a", welcomeMail)
@@ -256,17 +256,34 @@ func TestAMailTheServerMayHaveTakenIsNotSentAgain(t *testing.T) {
 	id := h.start(t, "ws-a", version, `{}`)
 	r := h.finished(t, "ws-a", id)
 
-	if r.State.Status != kernel.RunFailed || !strings.Contains(r.State.Failure, sendmail.ErrUncertainDelivery.Error()) {
-		t.Errorf("run = %+v, want failed as an uncertain delivery", r.State)
+	if want := `node "mail" failed: ` + worker.UncertainEffect; r.State.Status != kernel.RunFailed || r.State.Failure != want {
+		t.Errorf("run = %+v, want failed with %q", r.State, want)
 	}
-	if j := h.mailJob(t, id); j.status != "done" || j.attempt != 1 {
-		t.Errorf("mail job = %+v, want done on its only attempt", j)
+	if j := h.mailJob(t, id); j.status != "dead" || j.attempt != 1 || j.lastError == nil || *j.lastError != worker.UncertainEffect {
+		t.Errorf("mail job = %+v, want dead on its only attempt with the uncertain effect", j)
 	}
 	if n := len(s.Delivered()); n != 1 {
 		t.Errorf("the server received the message %d times, want once", n)
 	}
-	if n := h.count(t, "SELECT count(*) FROM step_attempts WHERE run_id = $1 AND node_id = 'mail'", id); n != 1 {
-		t.Errorf("attempts = %d, want 1", n)
+	if n := h.count(t, "SELECT count(*) FROM step_attempts WHERE run_id = $1 AND node_id = 'mail' AND outcome = 'uncertain'", id); n != 1 {
+		t.Errorf("uncertain attempts = %d, want 1", n)
+	}
+
+	if node, err := h.operator.Redrive(t.Context(), "ws-a", id); err != nil || node != "mail" {
+		t.Fatalf("redrive = %q, %v; want mail", node, err)
+	}
+	if r := h.finished(t, "ws-a", id); r.State.Status != kernel.RunCompleted {
+		t.Fatalf("run = %+v, want completed after the redrive", r.State)
+	}
+	got := s.Delivered()
+	if len(got) != 2 {
+		t.Fatalf("the server received the message %d times, want twice: the resend is the risk the operator took", len(got))
+	}
+	for _, sess := range got {
+		msg, err := mail.ReadMessage(strings.NewReader(sess.Message))
+		if want := "<" + messageIDOf(id) + ">"; err != nil || msg.Header.Get("Message-Id") != want {
+			t.Errorf("delivered Message-ID = %v, %v; want %s on both", msg, err, want)
+		}
 	}
 }
 
@@ -279,6 +296,7 @@ func TestPublishingRejectsAnInvalidSendMailConfigPointingAtTheField(t *testing.T
 		{"malformed sender", `{"from":"loja","to":"cliente@exemplo.com","subject":"Oi"}`, "from"},
 		{"missing subject", `{"from":"loja@exemplo.com","to":"cliente@exemplo.com","text":"Oi"}`, "subject"},
 		{"header injected in the subject", `{"from":"loja@exemplo.com","to":"cliente@exemplo.com","subject":"Oi\r\nBcc: todos@exemplo.com"}`, "subject"},
+		{"subject too long", `{"from":"loja@exemplo.com","to":"cliente@exemplo.com","subject":"` + strings.Repeat("ã", sendmail.MaxSubjectRunes+1) + `"}`, "subject"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync/atomic"
@@ -498,5 +499,63 @@ func TestAnAttemptHasTheTimesOfItsStep(t *testing.T) {
 	}
 	if !attemptStarted.Equal(stepStarted) || !attemptFinished.Equal(stepFinished) {
 		t.Errorf("attempt ran %s to %s, want the step's %s to %s", attemptStarted, attemptFinished, stepStarted, stepFinished)
+	}
+}
+
+var errResetAfterSending = errors.New("connection reset after the message was sent")
+
+func TestAnEffectThatMustNotRunTwiceAndReportsAnUncertainErrorGoesToTheDeadLetter(t *testing.T) {
+	fx := newEffect()
+	h := setupWith(t, fx)
+	version := h.publishEffect(t, "ws-a", notifyOnceSpec.Type, "ops")
+	h.runWorkers(t)
+	id := h.start(t, "ws-a", version, `{}`)
+
+	fx.next(t).release <- fmt.Errorf("send: %w", nodes.Uncertain(errResetAfterSending))
+	r := h.finished(t, "ws-a", id)
+
+	if want := `node "notify" failed: ` + worker.UncertainEffect; r.State.Status != kernel.RunFailed || r.State.Failure != want {
+		t.Errorf("run = %+v, want failed with %q", r.State, want)
+	}
+	if step := r.State.Steps["notify"]; step.Status != kernel.StepFailed || step.Error == nil || step.Error.Message != worker.UncertainEffect {
+		t.Errorf("notify step = %+v, want failed as an uncertain effect", step)
+	}
+	if j := h.notifyJob(t, id); j.status != "dead" || j.attempt != 1 || j.lastError == nil || *j.lastError != worker.UncertainEffect {
+		t.Errorf("notify job = %+v, want dead on its only attempt with the uncertain effect", j)
+	}
+	want := "send: " + errResetAfterSending.Error()
+	if got := h.attempts(t, id); len(got) != 1 || got[0].outcome != "uncertain" || got[0].err != want || got[0].open {
+		t.Errorf("attempts = %+v, want one closed as uncertain with the executor's error", got)
+	}
+	time.Sleep(50 * time.Millisecond)
+	fx.noMoreCalls(t)
+
+	h.redrive(t, "ws-a", id)
+	fx.next(t).release <- nil
+	if r := h.finished(t, "ws-a", id); r.State.Status != kernel.RunCompleted {
+		t.Errorf("run = %+v, want completed after the redrive", r.State)
+	}
+}
+
+func TestAResendableEffectThatReportsAnUncertainErrorIsRetried(t *testing.T) {
+	fx := newEffect()
+	h := setupWith(t, fx)
+	version := h.publishNotify(t, "ws-a", "ops")
+	h.runWorkers(t)
+	id := h.start(t, "ws-a", version, `{}`)
+
+	fx.next(t).release <- nodes.Uncertain(errResetAfterSending)
+	again := fx.next(t)
+	again.release <- nil
+	r := h.finished(t, "ws-a", id)
+
+	if r.State.Status != kernel.RunCompleted || again.attempt != 2 {
+		t.Errorf("run = %+v, second call on attempt %d; want completed on attempt 2", r.State, again.attempt)
+	}
+	if j := h.notifyJob(t, id); j.status != "done" || j.attempt != 2 {
+		t.Errorf("notify job = %+v, want done on attempt 2", j)
+	}
+	if got := h.attempts(t, id); len(got) != 2 || got[0].outcome != "retry" || got[1].outcome != "completed" {
+		t.Errorf("attempts = %+v, want a retry and a completed one", got)
 	}
 }

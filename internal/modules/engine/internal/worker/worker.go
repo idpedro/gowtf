@@ -40,7 +40,7 @@ func DefaultOptions() Options {
 
 const (
 	releaseTimeout  = 5 * time.Second
-	UncertainEffect = "uncertain effect: an earlier attempt may have run without recording its result"
+	UncertainEffect = "uncertain effect: the step may have had its effect, and its result is unknown"
 	ResultRejected  = "the database rejected the step result"
 )
 
@@ -53,6 +53,7 @@ type queue interface {
 	Commit(ctx context.Context, job run.Job, before, after kernel.RunState, cmds []kernel.Command) error
 	Retry(ctx context.Context, job run.Job, delay time.Duration, lastError string, failedAt time.Time) error
 	Bury(ctx context.Context, job run.Job, lastError string, before, after kernel.RunState, cmds []kernel.Command) error
+	BuryUncertain(ctx context.Context, job run.Job, lastError, cause string, before, after kernel.RunState, cmds []kernel.Command) error
 }
 
 type Worker struct {
@@ -210,6 +211,8 @@ func attemptedStep(job run.Job, before kernel.RunState, out outcome) (kernel.Ste
 		after = o.after
 	case buried:
 		after = o.after
+	case buriedUncertain:
+		after = o.after
 	}
 	step, added := after.Steps[job.NodeID]
 	if _, seen := before.Steps[job.NodeID]; job.Starts() || !added || seen {
@@ -236,6 +239,11 @@ func (w *Worker) settle(ctx context.Context, job run.Job, before kernel.RunState
 			return fmt.Errorf("move job to the dead letter: %w", err)
 		}
 		log.WarnContext(ctx, "job moved to the dead letter", slog.String("error", o.reason))
+	case buriedUncertain:
+		if err := w.store.BuryUncertain(ctx, job, UncertainEffect, o.cause, before, o.after, o.cmds); err != nil {
+			return fmt.Errorf("move job to the dead letter: %w", err)
+		}
+		log.WarnContext(ctx, "uncertain effect, job moved to the dead letter", slog.String("cause", o.cause))
 	}
 	return nil
 }
@@ -286,6 +294,9 @@ func (w *Worker) advance(ctx context.Context, job run.Job, g kernel.Graph, state
 	if err != nil {
 		return nil, err
 	}
+	if a.uncertain && !w.resends(n) {
+		return w.buryUncertain(g, state, a.step, a.step.Error.Message), nil
+	}
 	if !a.transient {
 		return w.step(g, state, a.step), nil
 	}
@@ -307,11 +318,20 @@ func (w *Worker) uncertain(ctx context.Context, job run.Job, g kernel.Graph, sta
 	}
 	if spec.OnUncertain == nodes.Fail {
 		log.WarnContext(ctx, "uncertain effect, failing the step without running it")
-		final := w.step(g, state, failed(kernel.StepResult{NodeID: n.ID, Started: now}, now, UncertainEffect))
-		return buried{reason: UncertainEffect, after: final.after, cmds: final.cmds}, true
+		return w.buryUncertain(g, state, kernel.StepResult{NodeID: n.ID, Started: now}, ""), true
 	}
 	log.InfoContext(ctx, "uncertain effect, running it again")
 	return nil, false
+}
+
+func (w *Worker) buryUncertain(g kernel.Graph, state kernel.RunState, step kernel.StepResult, cause string) buriedUncertain {
+	final := w.step(g, state, failed(step, w.now(), UncertainEffect))
+	return buriedUncertain{cause: cause, after: final.after, cmds: final.cmds}
+}
+
+func (w *Worker) resends(n kernel.Node) bool {
+	spec, ok := w.registry.Spec(n.Type)
+	return ok && spec.OnUncertain == nodes.Resend
 }
 
 func (w *Worker) step(g kernel.Graph, state kernel.RunState, in kernel.StepResult) advanced {
@@ -342,16 +362,21 @@ func (w *Worker) execute(ctx context.Context, job run.Job, n kernel.Node) (attem
 	cancel()
 	<-hbDone
 
-	var permanent *nodes.PermanentError
+	var (
+		permanent *nodes.PermanentError
+		uncertain *nodes.UncertainError
+	)
 	switch {
 	case lost.Load():
 		return attempt{}, run.ErrLeaseLost
 	case ctx.Err() != nil:
 		return attempt{}, ctx.Err()
-	case errors.As(err, &permanent):
-		return attempt{step: failed(step, w.now(), err.Error())}, nil
 	case err != nil:
-		return attempt{step: failed(step, w.now(), err.Error()), transient: true}, nil
+		return attempt{
+			step:      failed(step, w.now(), err.Error()),
+			transient: !errors.As(err, &permanent),
+			uncertain: errors.As(err, &uncertain),
+		}, nil
 	}
 	output, err := json.Marshal(out)
 	if err != nil {

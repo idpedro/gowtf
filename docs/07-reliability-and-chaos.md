@@ -9,7 +9,7 @@
 | Cada passo é executado **pelo menos uma vez** | Lease com expiração e reclaim |
 | O estado interno nunca é gravado em duplicidade | Fencing token no commit |
 | Efeitos externos **efetivamente uma vez** quando o destino aceita chave de idempotência (`http`, regra `Resend`) | Chave `run_id:node_id` em toda tentativa |
-| Efeitos que não podem repetir (`send_mail`, regra `Fail`) saem **no máximo uma vez**, e a dúvida fica visível: a execução falha e espera uma pessoa | Tentativa registrada antes do efeito; o próximo claim falha o passo sem executar; o erro depois do efeito é definitivo ([ADR 0011](adr/0011-uncertain-effect-per-node-type.md)) |
+| Efeitos que não podem repetir (`send_mail`, regra `Fail`) saem **no máximo uma vez** sem decisão humana, com um servidor que segue a RFC 5321, e a dúvida fica visível: a execução falha, o job vai para a dead letter e espera uma pessoa | Tentativa registrada antes do efeito; o próximo claim falha o passo sem executar; o erro depois do efeito volta como `nodes.Uncertain` e tem o mesmo desfecho ([ADR 0011](adr/0011-uncertain-effect-per-node-type.md)) |
 | Uma execução que desistiu continua do passo que falhou, por decisão de uma pessoa | Redrive da dead letter |
 | Resultado de um passo e próximo job são gravados juntos ou não são gravados | Fila no mesmo Postgres, mesma transação |
 | Eventos de entrada não são processados em duplicidade | Deduplicação por `source` + `id` |
@@ -46,7 +46,7 @@ Invariantes verificáveis depois de qualquer experimento:
 
 - **Fencing:** o worker A pega o job (token 7); o teste força a expiração do lease; o worker B pega (token 8) e faz o commit; o commit do A deve retornar `ErrLeaseLost`, e deve existir um único `step_execution` e um único próximo job.
 - **E-mail com o worker morto (a prova do M4):** o worker A envia ao Mailpit e trava antes de gravar, como num `kill -9`; o teste vence o lease, e o worker B pega o job. O executor não roda de novo, o Mailpit tem exatamente uma mensagem com o `Message-ID` da execução, e a execução termina `failed` com o motivo de efeito incerto. Depois do redrive, são duas mensagens e a execução termina `completed` (`internal/modules/engine/sendmail_test.go`).
-- **SMTP que cai depois de receber a mensagem:** um servidor falso em processo (`sendmailtest.Server`) derruba a conexão depois do ponto final do `DATA`; o servidor recebe a mensagem uma vez, e o passo falha sem retry.
+- **SMTP que cai depois de receber a mensagem:** um servidor falso em processo (`sendmailtest.Server`) derruba a conexão depois do ponto final do `DATA`; o servidor recebe a mensagem uma vez, o passo falha sem retry com o motivo de efeito incerto, e o job fica na dead letter. Depois do redrive, o servidor recebeu dois `DATA` e a execução termina `completed`.
 - **Join:** muitas goroutines terminando ramos simultaneamente, em laço, com `go test -race`.
 - **Shutdown:** com jobs em andamento, cancelar o `sigCtx` e verificar que nenhum job novo é pego, que os em andamento terminam e que os não começados voltam para `pending` sem gastar tentativa.
 - **Tempo:** testes de Wait e backoff com tempo falso (o núcleo puro recebe o "agora" como parâmetro).

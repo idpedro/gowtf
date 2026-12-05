@@ -16,12 +16,12 @@ const (
 	Silent Reply = "silent"
 )
 
-// Script is how the server answers one connection; an empty Reply is the positive one.
 type Script struct {
 	Greeting, Mail, Rcpt, Data, End, Quit Reply
 }
 
 type Session struct {
+	Hello    string
 	From, To string
 	Message  string
 	Ended    bool
@@ -40,7 +40,6 @@ type Server struct {
 	conns    []net.Conn
 }
 
-// NewServer answers the nth connection with the nth script, and the ones after the last with the last.
 func NewServer(t testing.TB, scripts ...Script) *Server {
 	t.Helper()
 	ln, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
@@ -110,6 +109,7 @@ func (s *Server) serve(conn net.Conn, script Script, sess *Session) {
 		var ok bool
 		switch strings.ToUpper(verb) {
 		case "EHLO", "HELO":
+			s.record(func() { sess.Hello = arg })
 			ok = s.reply(tp, "", "250 fake")
 		case "MAIL":
 			s.record(func() { sess.From = arg })

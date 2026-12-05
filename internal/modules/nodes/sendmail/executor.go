@@ -12,7 +12,11 @@ import (
 	"github.com/idpedro/gowtf/internal/modules/nodes"
 )
 
-const DefaultTimeout = 30 * time.Second
+const (
+	DefaultTimeout  = 30 * time.Second
+	quitTimeout     = 2 * time.Second
+	defaultHostname = "localhost"
+)
 
 var (
 	ErrUncertainDelivery = errors.New("sendmail: delivery uncertain: the server may have accepted the message")
@@ -20,16 +24,17 @@ var (
 )
 
 type Options struct {
-	Addr    string
-	Now     func() time.Time
-	Timeout time.Duration
+	Addr     string
+	Hostname string
+	Now      func() time.Time
+	Timeout  time.Duration
 }
 
 type Executor struct {
-	addr    string
-	now     func() time.Time
-	timeout time.Duration
-	dialer  net.Dialer
+	addr     string
+	hostname string
+	now      func() time.Time
+	timeout  time.Duration
 }
 
 func NewExecutor(o Options) *Executor {
@@ -39,7 +44,10 @@ func NewExecutor(o Options) *Executor {
 	if o.Timeout <= 0 {
 		o.Timeout = DefaultTimeout
 	}
-	return &Executor{addr: o.Addr, now: o.Now, timeout: o.Timeout}
+	if o.Hostname == "" {
+		o.Hostname = defaultHostname
+	}
+	return &Executor{addr: o.Addr, hostname: o.Hostname, now: o.Now, timeout: o.Timeout}
 }
 
 func (e *Executor) Execute(ctx context.Context, call nodes.Call) (map[string]any, error) {
@@ -47,7 +55,7 @@ func (e *Executor) Execute(ctx context.Context, call nodes.Call) (map[string]any
 	if !ok {
 		return nil, nodes.Permanent(fmt.Errorf("sendmail: config is %T, want a parsed sendmail.Config", call.Config))
 	}
-	id := MessageID(call.IdempotencyKey)
+	id := MessageID(call.IdempotencyKey, c.From.Address)
 	ctx, cancel := context.WithTimeout(ctx, e.timeout)
 	defer cancel()
 	if err := e.send(ctx, c, message(c, id, e.now())); err != nil {
@@ -57,7 +65,8 @@ func (e *Executor) Execute(ctx context.Context, call nodes.Call) (map[string]any
 }
 
 func (e *Executor) send(ctx context.Context, c Config, msg []byte) error {
-	conn, err := e.dialer.DialContext(ctx, "tcp", e.addr)
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, "tcp", e.addr)
 	if err != nil {
 		return fmt.Errorf("sendmail: connect to %s: %w", e.addr, err)
 	}
@@ -69,6 +78,9 @@ func (e *Executor) send(ctx context.Context, c Config, msg []byte) error {
 	client, err := smtp.NewClient(conn, host)
 	if err != nil {
 		return beforeTheMessage(ctx, "greeting", err)
+	}
+	if err := client.Hello(e.hostname); err != nil {
+		return beforeTheMessage(ctx, "EHLO", err)
 	}
 	if err := client.Mail(c.From.Address); err != nil {
 		return beforeTheMessage(ctx, "MAIL FROM", err)
@@ -83,11 +95,22 @@ func (e *Executor) send(ctx context.Context, c Config, msg []byte) error {
 	if _, err := w.Write(msg); err != nil {
 		return beforeTheMessage(ctx, "write the message", err)
 	}
+	if client.Text.R.Buffered() > 0 {
+		return nodes.Uncertain(fmt.Errorf("%w: the server replied before the end of the message", ErrUncertainDelivery))
+	}
 	if err := w.Close(); err != nil {
 		return afterTheMessage(ctx, err)
 	}
-	_ = client.Quit()
+	quit(ctx, conn, client)
 	return nil
+}
+
+func quit(ctx context.Context, conn net.Conn, client *smtp.Client) {
+	ctx, cancel := context.WithTimeout(ctx, quitTimeout)
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	_ = client.Quit()
 }
 
 func beforeTheMessage(ctx context.Context, stage string, err error) error {
@@ -98,8 +121,6 @@ func beforeTheMessage(ctx context.Context, stage string, err error) error {
 	return err
 }
 
-// afterTheMessage classifies an error that came after the final dot of DATA was sent:
-// only an explicit 4xx or 5xx reply says the server did not take the message.
 func afterTheMessage(ctx context.Context, err error) error {
 	switch code := replyCode(err); {
 	case code >= 500:
@@ -107,7 +128,7 @@ func afterTheMessage(ctx context.Context, err error) error {
 	case code >= 400:
 		return fmt.Errorf("sendmail: the server deferred the message: %w", err)
 	}
-	return nodes.Permanent(fmt.Errorf("%w: %w", ErrUncertainDelivery, withCause(ctx, err)))
+	return nodes.Uncertain(fmt.Errorf("%w: %w", ErrUncertainDelivery, withCause(ctx, err)))
 }
 
 func replyCode(err error) int {

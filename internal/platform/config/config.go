@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
@@ -67,10 +68,19 @@ func (c Config) validate() error {
 	if c.ShutdownTimeout <= 0 {
 		errs = append(errs, errors.New("SHUTDOWN_TIMEOUT must be positive"))
 	}
-	if _, port, err := net.SplitHostPort(c.NodesSMTPAddr); err != nil || port == "" {
-		errs = append(errs, fmt.Errorf("NODES_SMTP_ADDR must be host:port, got %q", c.NodesSMTPAddr))
+	if !isHostPort(c.NodesSMTPAddr) {
+		errs = append(errs, fmt.Errorf("NODES_SMTP_ADDR must be host:port with a port from 1 to 65535, got %q", c.NodesSMTPAddr))
 	}
 	return errors.Join(errs...)
+}
+
+func isHostPort(s string) bool {
+	host, port, err := net.SplitHostPort(s)
+	if err != nil || host == "" {
+		return false
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	return err == nil && n > 0
 }
 
 func byVariableName(err error) error {

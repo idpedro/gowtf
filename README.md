@@ -67,7 +67,7 @@ set -a; . ./.env; set +a                   # fora do task, carregue o .env antes
 go test -v ./internal/modules/engine/      # só a engine, mostrando cada teste
 ```
 
-Os testes que precisam do banco são pulados quando `DATABASE_URL` não está definido. Cada um migra um schema próprio, com nome aleatório, e o apaga no fim. Os do `send_mail` contra o Mailpit precisam também de `MAILPIT_URL` e `NODES_SMTP_ADDR` (estão no `.env.example`); cada teste procura só as mensagens com o `Message-ID` da sua execução e não apaga a caixa. Os e-mails ficam em http://127.0.0.1:58025.
+Os testes que precisam do banco são pulados quando `DATABASE_URL` não está definido. Cada um migra um schema próprio, com nome aleatório, e o apaga no fim. Os do `send_mail` contra o Mailpit precisam também de `MAILPIT_URL` e `NODES_SMTP_ADDR` (estão no `.env.example`), e no CI (com a variável `CI` definida) falham em vez de pular sem elas; cada teste procura só as mensagens com o `Message-ID` da sua execução e não apaga a caixa. Os e-mails ficam em http://127.0.0.1:58025.
 
 ### Reabrir uma execução que falhou (redrive)
 
@@ -106,7 +106,7 @@ Um `.env` na raiz alimenta o Docker Compose, o Taskfile e o admin. Pelo `task`, 
 | `NODES_SMTP_ADDR` | `127.0.0.1:51025` | Servidor SMTP (`host:porta`) do nó `send_mail`; o padrão é o Mailpit do Compose. Sem autenticação nem TLS por enquanto: em produção, só um relay numa rede confiável |
 | `PG_PORT` | `56432` | Porta do Postgres no host (Compose) |
 | `MAILPIT_SMTP_PORT` / `MAILPIT_WEB_PORT` | `51025` / `58025` | Portas do Mailpit no host (Compose) |
-| `MAILPIT_URL` | sem padrão | Só para os testes: a API do Mailpit, onde os testes do `send_mail` contam as mensagens. Sem ela (ou sem `NODES_SMTP_ADDR`), esses testes são pulados |
+| `MAILPIT_URL` | sem padrão | Só para os testes: a API do Mailpit, onde os testes do `send_mail` contam as mensagens. Sem ela (ou sem `NODES_SMTP_ADDR`), esses testes são pulados, menos no CI, onde falham |
 | `GOWTF_API_URL` | `http://127.0.0.1:8080` | Para onde o admin encaminha `/api` em dev |
 
 O `.env.example` traz os valores de dev (logs em texto e em `debug`, API só em `127.0.0.1`). Como as variáveis são lidas e como criar uma nova: [Ambiente](docs/conventions/environment.md).

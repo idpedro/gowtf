@@ -71,10 +71,20 @@ func TestLoadReadsTheSMTPAddress(t *testing.T) {
 	}
 }
 
-func TestLoadRefusesAnSMTPAddressWithoutAPort(t *testing.T) {
-	for _, addr := range []string{"mailpit", "mailpit:", ":"} {
-		_, err := config.Load(map[string]string{"DATABASE_URL": "postgres://x", "NODES_SMTP_ADDR": addr})
-		assertMentions(t, err, "NODES_SMTP_ADDR")
+func TestLoadRefusesAnSMTPAddressThatIsNotHostAndPort(t *testing.T) {
+	for _, addr := range []string{"mailpit", "mailpit:", ":", ":25", "mailpit:abc", "mailpit:0", "mailpit:65536", "mailpit:-1"} {
+		t.Run(addr, func(t *testing.T) {
+			_, err := config.Load(map[string]string{"DATABASE_URL": "postgres://x", "NODES_SMTP_ADDR": addr})
+			assertMentions(t, err, "NODES_SMTP_ADDR")
+		})
+	}
+}
+
+func TestLoadAcceptsAnSMTPAddressByNameOrIP(t *testing.T) {
+	for _, addr := range []string{"mailpit:1025", "127.0.0.1:25", "[::1]:587", "smtp.example.com:65535"} {
+		if _, err := config.Load(map[string]string{"DATABASE_URL": "postgres://x", "NODES_SMTP_ADDR": addr}); err != nil {
+			t.Errorf("Load(%q) = %v, want it accepted", addr, err)
+		}
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 type attempt struct {
 	step      kernel.StepResult
 	transient bool
+	uncertain bool
 }
 
 type outcome interface{ isOutcome() }
@@ -29,6 +30,13 @@ type buried struct {
 	cmds   []kernel.Command
 }
 
-func (advanced) isOutcome() {}
-func (retry) isOutcome()    {}
-func (buried) isOutcome()   {}
+type buriedUncertain struct {
+	cause string
+	after kernel.RunState
+	cmds  []kernel.Command
+}
+
+func (advanced) isOutcome()        {}
+func (retry) isOutcome()           {}
+func (buried) isOutcome()          {}
+func (buriedUncertain) isOutcome() {}

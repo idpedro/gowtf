@@ -48,6 +48,15 @@ func isPermanent(err error) bool {
 	return errors.As(err, &perm)
 }
 
+func isUncertain(err error) bool {
+	var uncertain *nodes.UncertainError
+	return errors.As(err, &uncertain)
+}
+
+func messageID(key string) string {
+	return sendmail.MessageID(key, "loja@exemplo.com")
+}
+
 // within fails the test if Execute does not return in time, instead of letting it hang the suite.
 func within(t *testing.T, e *sendmail.Executor, ctx context.Context, c nodes.Call) (map[string]any, error) {
 	t.Helper()
@@ -89,7 +98,7 @@ func TestASentMessageCarriesItsHeadersAndBody(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
-	id := sendmail.MessageID("run-1:mail")
+	id := messageID("run-1:mail")
 	if out["message_id"] != id {
 		t.Errorf("output = %v, want message_id %q", out, id)
 	}
@@ -154,7 +163,7 @@ func TestEveryAttemptSendsTheSameMessageID(t *testing.T) {
 
 	got := s.Delivered()
 	ids := []string{received(t, got[0]).Header.Get("Message-Id"), received(t, got[1]).Header.Get("Message-Id"), received(t, got[2]).Header.Get("Message-Id")}
-	if ids[0] != "<"+sendmail.MessageID("run-1:mail")+">" || ids[1] != ids[0] {
+	if ids[0] != "<"+messageID("run-1:mail")+">" || ids[1] != ids[0] {
 		t.Errorf("Message-IDs of two attempts = %q, %q; want the same one, from the idempotency key", ids[0], ids[1])
 	}
 	if ids[2] == ids[0] {
@@ -163,9 +172,24 @@ func TestEveryAttemptSendsTheSameMessageID(t *testing.T) {
 }
 
 func TestTheMessageIDIsAValidAddressSpec(t *testing.T) {
-	id := sendmail.MessageID("0193a3c4-7f6e-7c1a-9b2e-123456789abc:notify manager")
+	id := messageID("0193a3c4-7f6e-7c1a-9b2e-123456789abc:notify manager")
 	if _, err := mail.ParseAddress("<" + id + ">"); err != nil {
 		t.Errorf("MessageID = %q, not a valid id-left@id-right: %v", id, err)
+	}
+}
+
+func TestTheMessageIDTakesTheDomainOfTheSender(t *testing.T) {
+	tests := []struct{ from, domain string }{
+		{"loja@exemplo.com", "exemplo.com"},
+		{"avisos@mail.loja.com.br", "mail.loja.com.br"},
+		{`"a@b"@exemplo.com`, "exemplo.com"},
+	}
+	for _, tt := range tests {
+		id := sendmail.MessageID("run-1:mail", tt.from)
+		left, right, _ := strings.Cut(id, "@")
+		if right != tt.domain || left != strings.TrimSuffix(messageID("run-1:mail"), "@exemplo.com") {
+			t.Errorf("MessageID(run-1:mail, %q) = %q, want the key's hash at %s", tt.from, id, tt.domain)
+		}
 	}
 }
 
@@ -248,8 +272,8 @@ func TestAnErrorAfterTheServerMayHaveTheMessageIsAnUncertainDelivery(t *testing.
 
 			_, err := within(t, e, t.Context(), call(config(t, welcome), "run-1:mail"))
 
-			if !isPermanent(err) || !errors.Is(err, sendmail.ErrUncertainDelivery) {
-				t.Errorf("err = %v, want a permanent uncertain delivery", err)
+			if !isUncertain(err) || isPermanent(err) || !errors.Is(err, sendmail.ErrUncertainDelivery) {
+				t.Errorf("err = %v, want an uncertain delivery, neither permanent nor transient", err)
 			}
 			if n := len(s.Delivered()); n != 1 {
 				t.Errorf("the server received %d messages, want 1", n)
@@ -292,13 +316,106 @@ func TestASilentServerDoesNotHoldTheWorker(t *testing.T) {
 	}
 }
 
+func TestAReplyQueuedBeforeTheEndOfTheMessageMakesTheDeliveryUncertain(t *testing.T) {
+	s := sendmailtest.NewServer(t, sendmailtest.Script{Data: "354 go ahead\r\n451 stale"}, sendmailtest.Script{})
+
+	_, err := within(t, executor(s.Addr), t.Context(), call(config(t, welcome), "run-1:mail"))
+
+	if !isUncertain(err) || isPermanent(err) || !errors.Is(err, sendmail.ErrUncertainDelivery) {
+		t.Errorf("err = %v, want an uncertain delivery: the 451 cannot be told apart from a reply to the final dot", err)
+	}
+	if n := len(s.Sessions()); n != 1 {
+		t.Errorf("connections = %d, want 1", n)
+	}
+}
+
 func TestAFailedQuitAfterTheServerTookTheMessageIsASuccess(t *testing.T) {
-	s := sendmailtest.NewServer(t, sendmailtest.Script{Quit: sendmailtest.Drop})
+	tests := []struct {
+		name string
+		quit sendmailtest.Reply
+	}{
+		{"connection dropped", sendmailtest.Drop},
+		{"no reply", sendmailtest.Silent},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := sendmailtest.NewServer(t, sendmailtest.Script{Quit: tt.quit})
+			e := sendmail.NewExecutor(sendmail.Options{Addr: s.Addr, Now: clock, Timeout: 30 * time.Second})
 
-	out, err := within(t, executor(s.Addr), t.Context(), call(config(t, welcome), "run-1:mail"))
+			out, err := within(t, e, t.Context(), call(config(t, welcome), "run-1:mail"))
 
-	if err != nil || out["message_id"] != sendmail.MessageID("run-1:mail") {
-		t.Errorf("Execute = %v, %v; want the message id", out, err)
+			if err != nil || out["message_id"] != messageID("run-1:mail") {
+				t.Errorf("Execute = %v, %v; want the message id", out, err)
+			}
+		})
+	}
+}
+
+func TestTheClientIntroducesItselfWithTheConfiguredHostname(t *testing.T) {
+	tests := []struct{ hostname, want string }{
+		{"worker-7.exemplo.com", "worker-7.exemplo.com"},
+		{"", "localhost"},
+	}
+	for _, tt := range tests {
+		s := sendmailtest.NewServer(t)
+		e := sendmail.NewExecutor(sendmail.Options{Addr: s.Addr, Hostname: tt.hostname, Now: clock})
+
+		if _, err := within(t, e, t.Context(), call(config(t, welcome), "run-1:mail")); err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if got := s.Sessions()[0].Hello; got != tt.want {
+			t.Errorf("hostname %q: EHLO %q, want %q", tt.hostname, got, tt.want)
+		}
+	}
+}
+
+func TestNoHeaderLineOfTheLongestMessageIsTooLong(t *testing.T) {
+	long := func(n int) string { return strings.Repeat("a", n-len("@exemplo.com")) + "@exemplo.com" }
+	tests := []struct {
+		name              string
+		from, to, subject string
+		limit             int
+	}{
+		{
+			name:    "names and subject folded",
+			from:    "Loja de Calçados Confortáveis e Duráveis da Família Gonçalves <loja@exemplo.com>",
+			to:      "Cliente Muito Querido da Silva Pereira Gonçalves Albuquerque <cliente@exemplo.com>",
+			subject: strings.Repeat("ação ", sendmail.MaxSubjectRunes/5),
+			limit:   78,
+		},
+		{
+			name:    "every field at its limit",
+			from:    long(sendmail.MaxAddressBytes),
+			to:      long(sendmail.MaxAddressBytes),
+			subject: strings.Repeat("😀", sendmail.MaxSubjectRunes),
+			limit:   998,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := sendmailtest.NewServer(t)
+			subject := tt.subject
+			raw, err := json.Marshal(map[string]string{"from": tt.from, "to": tt.to, "subject": subject, "text": "Oi"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := config(t, string(raw))
+
+			if _, err := within(t, executor(s.Addr), t.Context(), call(c, "run-1:mail")); err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+			msg := s.Delivered()[0].Message
+			head, _, _ := strings.Cut(msg, "\n\n")
+			for line := range strings.SplitSeq(head, "\n") {
+				if len(line) > tt.limit {
+					t.Errorf("header line of %d bytes, want at most %d: %q", len(line), tt.limit, line)
+				}
+			}
+			got, err := new(mime.WordDecoder).DecodeHeader(received(t, s.Delivered()[0]).Header.Get("Subject"))
+			if err != nil || got != subject {
+				t.Errorf("Subject decoded = %q, %v; want %q", got, err, subject)
+			}
+		})
 	}
 }
 
@@ -329,11 +446,29 @@ func TestTheMessageArrivesInMailpitWithItsHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
-	got := m.Arrived(t, sendmail.MessageID(key), 1)
+	got := m.Arrived(t, messageID(key), 1)
 	if len(got) != 1 || out["message_id"] != got[0].MessageID {
 		t.Fatalf("mailpit has %+v, want one message with the id %v", got, out["message_id"])
 	}
 	if got[0].Subject != "Olá, pedido 42" || got[0].From.Address != "loja@exemplo.com" || len(got[0].To) != 1 || got[0].To[0].Address != "cliente@exemplo.com" {
 		t.Errorf("message = %+v, want the subject, sender and recipient of the config", got[0])
+	}
+}
+
+func TestALongNonASCIISubjectArrivesInMailpitIntact(t *testing.T) {
+	m := mailpittest.New(t)
+	key := rand.Text() + ":mail"
+	subject := strings.Repeat("Confirmação ", sendmail.MaxSubjectRunes/12) + "ok"
+	raw, err := json.Marshal(map[string]string{"from": "Loja <loja@exemplo.com>", "to": "cliente@exemplo.com", "subject": subject})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := within(t, sendmail.NewExecutor(sendmail.Options{Addr: m.SMTPAddr, Now: clock}), t.Context(), call(config(t, string(raw)), key)); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	got := m.Arrived(t, messageID(key), 1)
+	if len(got) != 1 || got[0].Subject != subject {
+		t.Errorf("mailpit has %+v, want one message with the subject %q", got, subject)
 	}
 }

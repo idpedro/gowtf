@@ -9,6 +9,10 @@ import (
 	"time"
 )
 
+const notConfigured = "MAILPIT_URL or NODES_SMTP_ADDR not set"
+
+var client = &http.Client{Timeout: 5 * time.Second}
+
 type Mailpit struct {
 	URL      string
 	SMTPAddr string
@@ -27,14 +31,24 @@ type Message struct {
 	Subject   string
 }
 
-// New skips the test unless MAILPIT_URL (the web API) and NODES_SMTP_ADDR (where the worker sends) are set.
 func New(t testing.TB) Mailpit {
 	t.Helper()
-	m := Mailpit{URL: os.Getenv("MAILPIT_URL"), SMTPAddr: os.Getenv("NODES_SMTP_ADDR")}
-	if m.URL == "" || m.SMTPAddr == "" {
-		t.Skip("MAILPIT_URL or NODES_SMTP_ADDR not set")
+	return newFromEnv(t, os.LookupEnv)
+}
+
+func newFromEnv(t testing.TB, lookup func(string) (string, bool)) Mailpit {
+	t.Helper()
+	webURL, _ := lookup("MAILPIT_URL")
+	smtpAddr, _ := lookup("NODES_SMTP_ADDR")
+	if webURL != "" && smtpAddr != "" {
+		return Mailpit{URL: webURL, SMTPAddr: smtpAddr}
 	}
-	return m
+	if _, ci := lookup("CI"); ci {
+		t.Fatal(notConfigured + " in CI, where the Mailpit tests must run")
+		return Mailpit{}
+	}
+	t.Skip(notConfigured)
+	return Mailpit{}
 }
 
 func (m Mailpit) Messages(t testing.TB, messageID string) []Message {
@@ -44,7 +58,7 @@ func (m Mailpit) Messages(t testing.TB, messageID string) []Message {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("mailpit: %v", err)
 	}
@@ -65,7 +79,6 @@ func (m Mailpit) Messages(t testing.TB, messageID string) []Message {
 	return out
 }
 
-// Arrived waits until Mailpit holds at least n messages with the Message-ID, and returns all of them.
 func (m Mailpit) Arrived(t testing.TB, messageID string, n int) []Message {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -46,11 +47,18 @@ func TestTheSendMailNodeSendsToTheConfiguredServer(t *testing.T) {
 
 	out, err := executor.Execute(t.Context(), nodes.Call{Config: cfg, IdempotencyKey: "run-1:mail", Attempt: 1})
 
-	if err != nil || out["message_id"] != sendmail.MessageID("run-1:mail") {
+	if err != nil || out["message_id"] != sendmail.MessageID("run-1:mail", "loja@example.com") {
 		t.Fatalf("Execute = %v, %v; want the message id", out, err)
 	}
 	if n := len(s.Delivered()); n != 1 {
 		t.Errorf("the configured server received %d messages, want 1", n)
+	}
+	hostname, err := os.Hostname()
+	if err != nil || hostname == "" {
+		hostname = "localhost"
+	}
+	if got := s.Sessions()[0].Hello; got != hostname {
+		t.Errorf("EHLO %q, want the machine's name %q", got, hostname)
 	}
 }
 
