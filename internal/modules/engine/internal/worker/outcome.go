@@ -6,10 +6,18 @@ import (
 	"github.com/idpedro/gowtf/internal/modules/engine/internal/kernel"
 )
 
+type attemptKind int
+
+const (
+	succeeded attemptKind = iota + 1
+	transient
+	permanent
+	uncertain
+)
+
 type attempt struct {
-	step      kernel.StepResult
-	transient bool
-	uncertain bool
+	step kernel.StepResult
+	kind attemptKind
 }
 
 type outcome interface{ isOutcome() }

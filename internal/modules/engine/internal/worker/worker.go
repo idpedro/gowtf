@@ -294,11 +294,13 @@ func (w *Worker) advance(ctx context.Context, job run.Job, g kernel.Graph, state
 	if err != nil {
 		return nil, err
 	}
-	if a.uncertain && !w.resends(n) {
-		return w.buryUncertain(g, state, a.step, a.step.Error.Message), nil
-	}
-	if !a.transient {
+	switch a.kind {
+	case succeeded, permanent:
 		return w.step(g, state, a.step), nil
+	case uncertain:
+		if !w.resends(n) {
+			return w.buryUncertain(g, state, a.step, a.step.Error.Message), nil
+		}
 	}
 	reason := a.step.Error.Message
 	if !w.opts.Retry.exhausted(job.Attempt) {
@@ -343,7 +345,7 @@ func (w *Worker) execute(ctx context.Context, job run.Job, n kernel.Node) (attem
 	step := kernel.StepResult{NodeID: n.ID, Started: w.now()}
 	exec, ok := w.registry.Executor(n.Type)
 	if !ok {
-		return attempt{step: failed(step, w.now(), fmt.Sprintf("no executor registered for type %q", n.Type))}, nil
+		return attempt{step: failed(step, w.now(), fmt.Sprintf("no executor registered for type %q", n.Type)), kind: permanent}, nil
 	}
 	if err := w.store.StartAttempt(ctx, job, step.Started); err != nil {
 		return attempt{}, fmt.Errorf("record attempt: %w", err)
@@ -362,28 +364,36 @@ func (w *Worker) execute(ctx context.Context, job run.Job, n kernel.Node) (attem
 	cancel()
 	<-hbDone
 
-	var (
-		permanent *nodes.PermanentError
-		uncertain *nodes.UncertainError
-	)
 	switch {
 	case lost.Load():
 		return attempt{}, run.ErrLeaseLost
 	case ctx.Err() != nil:
 		return attempt{}, ctx.Err()
 	case err != nil:
-		return attempt{
-			step:      failed(step, w.now(), err.Error()),
-			transient: !errors.As(err, &permanent),
-			uncertain: errors.As(err, &uncertain),
-		}, nil
+		return attempt{step: failed(step, w.now(), err.Error()), kind: classify(err)}, nil
 	}
 	output, err := json.Marshal(out)
 	if err != nil {
-		return attempt{step: failed(step, w.now(), fmt.Sprintf("encode output: %v", err))}, nil
+		return attempt{step: failed(step, w.now(), fmt.Sprintf("encode output: %v", err)), kind: permanent}, nil
 	}
 	step.Status, step.Output, step.Finished = kernel.StepCompleted, output, w.now()
-	return attempt{step: step}, nil
+	return attempt{step: step, kind: succeeded}, nil
+}
+
+// classify reads the executor's error. An error marked both uncertain and permanent is uncertain:
+// permanent claims the effect did not happen, and the uncertain mark says nobody knows.
+func classify(err error) attemptKind {
+	var (
+		u *nodes.UncertainError
+		p *nodes.PermanentError
+	)
+	switch {
+	case errors.As(err, &u):
+		return uncertain
+	case errors.As(err, &p):
+		return permanent
+	}
+	return transient
 }
 
 func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelFunc, job run.Job, lost *atomic.Bool) {
