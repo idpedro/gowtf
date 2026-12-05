@@ -51,6 +51,7 @@ const (
 	outcomeCompleted outcome = "completed"
 	outcomeFailed    outcome = "failed"
 	outcomeRetry     outcome = "retry"
+	outcomeUncertain outcome = "uncertain"
 )
 
 type Run struct {

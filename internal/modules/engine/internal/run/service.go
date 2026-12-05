@@ -154,6 +154,14 @@ func (s *Store) Commit(ctx context.Context, job Job, before, after kernel.RunSta
 }
 
 func (s *Store) Bury(ctx context.Context, job Job, lastError string, before, after kernel.RunState, cmds []kernel.Command) error {
+	return s.bury(ctx, job, lastError, outcomeFailed, lastError, before, after, cmds)
+}
+
+func (s *Store) BuryUncertain(ctx context.Context, job Job, lastError, cause string, before, after kernel.RunState, cmds []kernel.Command) error {
+	return s.bury(ctx, job, lastError, outcomeUncertain, cause, before, after, cmds)
+}
+
+func (s *Store) bury(ctx context.Context, job Job, lastError string, o outcome, attemptError string, before, after kernel.RunState, cmds []kernel.Command) error {
 	bury := func(tx pgx.Tx) error {
 		if err := s.repo.bury(ctx, tx, job, lastError); err != nil {
 			return err
@@ -162,7 +170,7 @@ func (s *Store) Bury(ctx context.Context, job Job, lastError string, before, aft
 		if !ok {
 			return nil
 		}
-		return s.repo.finishAttempt(ctx, tx, job, outcomeFailed, lastError, step.Finished)
+		return s.repo.finishAttempt(ctx, tx, job, o, attemptError, step.Finished)
 	}
 	return s.commit(ctx, job, bury, before, after, cmds)
 }

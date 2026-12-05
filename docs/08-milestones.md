@@ -124,6 +124,15 @@ No board e nas issues, sempre o nome descritivo junto do nome da música.
 
 **Pronto quando:** um `kill -9` no meio de um `send_mail` não gera e-mail duplicado no Mailpit (ou, quando o risco é aceito, isso está documentado).
 
+**Status:** concluído em 2026-12-05. Planejado e acompanhado em cinco tickets no Linear (projeto gowtf, milestone M4). Fecha com o [ADR 0011](adr/0011-uncertain-effect-per-node-type.md) aceito.
+- Retries: todo erro de effect é passageiro, a menos que o executor o marque com `nodes.Permanent` (definitivo) ou `nodes.Uncertain` (o efeito pode ter acontecido; segue a regra do nó para o efeito incerto); backoff exponencial com *full jitter* (base 1s, teto 5 min, 5 tentativas) e dead letter como status do job ([04 · Engine](04-engine.md#retries-sick-sick-sick)).
+- Tentativas: cada uma é uma linha em `engine.step_attempts`, registrada antes do executor e fechada na transação do desfecho. A tentativa aberta de um claim anterior vira `uncertain`, e a `Spec` de todo effect declara o que fazer com ela (`nodes.Resend` ou `nodes.Fail`). O job que derruba o worker vai para a dead letter depois de `CrashLimit` claims sem resultado ([04 · Engine](04-engine.md#tentativas-e-efeito-incerto)).
+- Nó `http`: `Idempotency-Key` em toda chamada, `Resend`, classificação de 4xx e 5xx, resposta até 1 MiB e proteção contra SSRF ligada por padrão ([05 · Nós](05-nodes-and-type-system.md#tipos-de-nó-do-m4)).
+- Redrive: `gowtf redrive --workspace <ws> <run-id>` reabre uma execução da dead letter do passo que falhou, com uma série nova de tentativas no mesmo job ([04 · Engine](04-engine.md#redrive-reabrir-uma-execução-que-desistiu)).
+- Nó `send_mail`: SMTP pelo `net/smtp` para `NODES_SMTP_ADDR` (o Mailpit em dev), `Fail`, `Message-ID` derivado da chave de idempotência, 5xx definitivo e 4xx passageiro, e o erro depois do ponto final do `DATA` tratado como entrega incerta (`nodes.Uncertain`), que vai para a dead letter como o worker que morre e pode ser reaberta pelo redrive. A prova roda contra o Mailpit: o worker que morre depois de enviar não gera um segundo e-mail, e o redrive reenvia com o mesmo `Message-ID` ([05 · Nós](05-nodes-and-type-system.md#tipos-de-nó-do-m4)). O CI sobe o Mailpit; os testes que dependem dele pulam sem `MAILPIT_URL` na máquina de quem desenvolve e falham no CI.
+
+**Fica para depois:** `AUTH` e `STARTTLS` no `send_mail` antes de produção; configuração de retry por nó; o experimento de latência e queda no SMTP com Toxiproxy (M10); a leitura das tentativas na timeline (HI-1).
+
 ---
 
 ## M5 · ...Like Clockwork: tempo e paralelismo

@@ -27,8 +27,16 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U gowtf -d gowtf"
           --health-interval 2s --health-timeout 3s --health-retries 30
+      mailpit:
+        image: axllent/mailpit:v1.34.1
+        ports: ["1025:1025", "8025:8025"]
+        options: >-
+          --health-cmd "/mailpit readyz"
+          --health-interval 2s --health-timeout 3s --health-retries 30
     env:
       DATABASE_URL: postgres://gowtf:gowtf@127.0.0.1:5432/gowtf?sslmode=disable
+      NODES_SMTP_ADDR: 127.0.0.1:1025
+      MAILPIT_URL: http://127.0.0.1:8025
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7

@@ -78,7 +78,7 @@ identity: fora do grafo (ADR 0010)
 - **Transações** pertencem ao service. Repositórios aceitam um executor (`pgx.Tx` ou o pool) para participar dela. Uma transação nunca cruza módulos: cada um tem o próprio pool.
 - **Pool:** `DB_MAX_CONNS_PER_MODULE` por módulo. A soma de todos os módulos e processos precisa caber no limite do Postgres.
 - **`search_path` é parâmetro de conexão**, então não funciona atrás de um PgBouncer em modo transação. Se um pooler entrar, o caminho é modo sessão ou SQL com o schema explícito.
-- **Teste de integração** usa `databasetest.Schema(t, <m>.Migrations())`, que migra um schema descartável com nome aleatório e o apaga no fim. O `go test ./...` roda pacotes em paralelo, e um schema por teste evita que dois pacotes disputem as mesmas tabelas. Sem `DATABASE_URL`, o teste é pulado.
+- **Teste de integração** usa `databasetest.Schema(t, <m>.Migrations())`, que migra um schema descartável com nome aleatório e o apaga no fim. O `go test ./...` roda pacotes em paralelo, e um schema por teste evita que dois pacotes disputem as mesmas tabelas. Sem `DATABASE_URL`, o teste é pulado. Do mesmo jeito, `mailpittest.New(t)` dá o Mailpit de dev e pula sem `MAILPIT_URL` (no CI, falha); o teste busca as mensagens pelo `Message-ID` da própria execução e nunca apaga a caixa, porque os pacotes rodam em paralelo. `Arrived` volta assim que chegam as mensagens esperadas; quem afirma que não houve outro envio usa `Exactly`, que depois disso observa a contagem por 1s, senão uma duplicata atrasada passaria.
 - **Migração concorrente é segura.** O `database.Migrate` segura um advisory lock por schema durante a criação do schema e o goose, então duas réplicas rodando `migrate` ao mesmo tempo se enfileiram. Por isso o pool de migração precisa de 2 conexões: uma segura o lock.
 
 ## Workspace e quem está chamando
@@ -94,9 +94,9 @@ identity: fora do grafo (ADR 0010)
 
 ## Nós (`nodes`)
 
-Cada tipo de nó é um subpacote público (`nodes/condition`, `nodes/http`) com `Spec` e executor, registrado explicitamente no `internal/app`, nunca em `init()` (ADR 0007). `nodes` é folha: não importa nenhum módulo, nem o kernel; o engine adapta o registro ao kernel em `engine/internal/plugins`.
+Cada tipo de nó é um subpacote público (`nodes/condition`, `nodes/http`, `nodes/sendmail`) com `Spec` e executor, registrado explicitamente no `internal/app`, nunca em `init()` (ADR 0007). `nodes` é folha: não importa nenhum módulo, nem o kernel; o engine adapta o registro ao kernel em `engine/internal/plugins`.
 
-Todo `internal/modules/nodes/**` segue as regras de pureza do kernel (depguard `compute-nodes` e forbidigo), porque os nós compute rodam dentro do `Advance`. Um nó effect entra como exceção explícita nessa regra, para que esquecer a exceção quebre o lint em vez de liberar I/O num nó compute.
+Todo `internal/modules/nodes/**` segue as regras de pureza do kernel (depguard `compute-nodes` e forbidigo), porque os nós compute rodam dentro do `Advance`. Um nó effect entra como exceção explícita nessa regra, para que esquecer a exceção quebre o lint em vez de liberar I/O num nó compute. Hoje são o `http` e o `sendmail`; o `arch:verify` prova que outro pacote de `nodes` com I/O de rede é recusado e que os dois continuam folha. A exceção é só do depguard: o forbidigo continua valendo, então o effect que precisa do relógio o recebe injetado (`sendmail.Options.Now`). O servidor falso de um effect para os testes fica num subpacote `<tipo>test` (`sendmail/sendmailtest`), coberto pela mesma exceção.
 
 ## Checklist de um módulo novo
 
