@@ -12,17 +12,23 @@ import (
 const buryJob = `-- name: BuryJob :execrows
 UPDATE jobs
 SET status = 'dead', locked_until = NULL, last_error = $1::text
-WHERE id = $2 AND lease_token = $3 AND status = 'running'
+WHERE id = $2 AND workspace_id = $3 AND lease_token = $4 AND status = 'running'
 `
 
 type BuryJobParams struct {
-	LastError  string
-	ID         string
-	LeaseToken int64
+	LastError   string
+	ID          string
+	WorkspaceID string
+	LeaseToken  int64
 }
 
 func (q *Queries) BuryJob(ctx context.Context, arg BuryJobParams) (int64, error) {
-	result, err := q.db.Exec(ctx, buryJob, arg.LastError, arg.ID, arg.LeaseToken)
+	result, err := q.db.Exec(ctx, buryJob,
+		arg.LastError,
+		arg.ID,
+		arg.WorkspaceID,
+		arg.LeaseToken,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -45,7 +51,7 @@ SET status       = 'running',
     lease_token  = j.lease_token + 1
 FROM next
 WHERE j.id = next.id
-RETURNING j.id, j.workspace_id, j.run_id, j.node_id, j.lease_token, j.attempt
+RETURNING j.id, j.workspace_id, j.run_id, j.node_id, j.lease_token, j.attempt, j.released
 `
 
 type ClaimJobsParams struct {
@@ -60,6 +66,7 @@ type ClaimJobsRow struct {
 	NodeID      *string
 	LeaseToken  int64
 	Attempt     int32
+	Released    int32
 }
 
 func (q *Queries) ClaimJobs(ctx context.Context, arg ClaimJobsParams) ([]ClaimJobsRow, error) {
@@ -78,6 +85,7 @@ func (q *Queries) ClaimJobs(ctx context.Context, arg ClaimJobsParams) ([]ClaimJo
 			&i.NodeID,
 			&i.LeaseToken,
 			&i.Attempt,
+			&i.Released,
 		); err != nil {
 			return nil, err
 		}
@@ -108,17 +116,23 @@ func (q *Queries) EnqueueJob(ctx context.Context, arg EnqueueJobParams) error {
 const extendLease = `-- name: ExtendLease :execrows
 UPDATE jobs
 SET locked_until = now() + $1::bigint * interval '1 millisecond'
-WHERE id = $2 AND lease_token = $3 AND status = 'running'
+WHERE id = $2 AND workspace_id = $3 AND lease_token = $4 AND status = 'running'
 `
 
 type ExtendLeaseParams struct {
-	LeaseMs    int64
-	ID         string
-	LeaseToken int64
+	LeaseMs     int64
+	ID          string
+	WorkspaceID string
+	LeaseToken  int64
 }
 
 func (q *Queries) ExtendLease(ctx context.Context, arg ExtendLeaseParams) (int64, error) {
-	result, err := q.db.Exec(ctx, extendLease, arg.LeaseMs, arg.ID, arg.LeaseToken)
+	result, err := q.db.Exec(ctx, extendLease,
+		arg.LeaseMs,
+		arg.ID,
+		arg.WorkspaceID,
+		arg.LeaseToken,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -128,16 +142,17 @@ func (q *Queries) ExtendLease(ctx context.Context, arg ExtendLeaseParams) (int64
 const finishJob = `-- name: FinishJob :execrows
 UPDATE jobs
 SET status = 'done', locked_until = NULL
-WHERE id = $1 AND lease_token = $2 AND status = 'running'
+WHERE id = $1 AND workspace_id = $2 AND lease_token = $3 AND status = 'running'
 `
 
 type FinishJobParams struct {
-	ID         string
-	LeaseToken int64
+	ID          string
+	WorkspaceID string
+	LeaseToken  int64
 }
 
 func (q *Queries) FinishJob(ctx context.Context, arg FinishJobParams) (int64, error) {
-	result, err := q.db.Exec(ctx, finishJob, arg.ID, arg.LeaseToken)
+	result, err := q.db.Exec(ctx, finishJob, arg.ID, arg.WorkspaceID, arg.LeaseToken)
 	if err != nil {
 		return 0, err
 	}
@@ -146,17 +161,27 @@ func (q *Queries) FinishJob(ctx context.Context, arg FinishJobParams) (int64, er
 
 const releaseJob = `-- name: ReleaseJob :execrows
 UPDATE jobs
-SET status = 'pending', locked_until = NULL
-WHERE id = $1 AND lease_token = $2 AND status = 'running'
+SET status       = 'pending',
+    locked_until = NULL,
+    run_at       = greatest(run_at, now() + $1::bigint * interval '1 millisecond'),
+    released     = released + 1
+WHERE id = $2 AND workspace_id = $3 AND lease_token = $4 AND status = 'running'
 `
 
 type ReleaseJobParams struct {
-	ID         string
-	LeaseToken int64
+	DelayMs     int64
+	ID          string
+	WorkspaceID string
+	LeaseToken  int64
 }
 
 func (q *Queries) ReleaseJob(ctx context.Context, arg ReleaseJobParams) (int64, error) {
-	result, err := q.db.Exec(ctx, releaseJob, arg.ID, arg.LeaseToken)
+	result, err := q.db.Exec(ctx, releaseJob,
+		arg.DelayMs,
+		arg.ID,
+		arg.WorkspaceID,
+		arg.LeaseToken,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -170,14 +195,15 @@ SET status       = 'pending',
     run_at       = now() + $1::bigint * interval '1 millisecond',
     attempt      = attempt + 1,
     last_error   = $2::text
-WHERE id = $3 AND lease_token = $4 AND status = 'running'
+WHERE id = $3 AND workspace_id = $4 AND lease_token = $5 AND status = 'running'
 `
 
 type RetryJobParams struct {
-	DelayMs    int64
-	LastError  string
-	ID         string
-	LeaseToken int64
+	DelayMs     int64
+	LastError   string
+	ID          string
+	WorkspaceID string
+	LeaseToken  int64
 }
 
 func (q *Queries) RetryJob(ctx context.Context, arg RetryJobParams) (int64, error) {
@@ -185,6 +211,7 @@ func (q *Queries) RetryJob(ctx context.Context, arg RetryJobParams) (int64, erro
 		arg.DelayMs,
 		arg.LastError,
 		arg.ID,
+		arg.WorkspaceID,
 		arg.LeaseToken,
 	)
 	if err != nil {

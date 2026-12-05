@@ -19,6 +19,7 @@ type Job struct {
 	LockedUntil *time.Time
 	Attempt     int32
 	LastError   *string
+	Released    int32
 }
 
 type Run struct {
@@ -32,6 +33,18 @@ type Run struct {
 	CreatedAt         time.Time
 	StartedAt         *time.Time
 	FinishedAt        *time.Time
+}
+
+type StepAttempt struct {
+	WorkspaceID string
+	RunID       string
+	NodeID      string
+	Attempt     int32
+	LeaseToken  int64
+	StartedAt   time.Time
+	FinishedAt  *time.Time
+	Outcome     *string
+	Error       *string
 }
 
 type StepExecution struct {

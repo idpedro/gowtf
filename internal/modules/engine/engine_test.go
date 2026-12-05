@@ -33,6 +33,7 @@ func registry(notify nodes.Executor) *nodes.Registry {
 	r.RegisterCompute(condition.Spec, condition.Predicate{})
 	r.RegisterEnd(end.Spec)
 	r.RegisterEffect(notifySpec, notify)
+	r.RegisterEffect(notifyOnceSpec, notify)
 	return r
 }
 
@@ -60,10 +61,15 @@ func setupNodes(t *testing.T, reg *nodes.Registry) harness {
 
 func (h harness) runWorkers(t *testing.T) {
 	t.Helper()
+	h.runWorkersWith(t, WorkerOptions{Concurrency: 4, BatchSize: 10, Grace: time.Second})
+}
+
+func (h harness) runWorkersWith(t *testing.T, o WorkerOptions) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- h.engine.RunWorkers(ctx, WorkerOptions{Concurrency: 4, BatchSize: 10, Grace: time.Second})
+		done <- h.engine.RunWorkers(ctx, o)
 	}()
 	t.Cleanup(func() {
 		cancel()

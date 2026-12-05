@@ -18,8 +18,9 @@ Cada tipo de nó tem **duas faces**: a `Spec`, que o compilador (módulo `workfl
 ```go
 type Spec struct {
 	Type        string
-	Kind        Kind     // trigger | compute | effect | end
-	Branches    []string // ramos que o nó escolhe; vazio = uma aresta de saída
+	Kind        Kind          // trigger | compute | effect | end
+	Branches    []string      // ramos que o nó escolhe; vazio = uma aresta de saída
+	OnUncertain UncertainRule // só effect, obrigatório: nodes.Resend | nodes.Fail
 	ParseConfig func(raw json.RawMessage) (any, error)
 }
 
@@ -42,6 +43,7 @@ func Permanent(err error) error // marca o erro como definitivo; Permanent(nil) 
 
 - **Os erros aparecem na publicação, não na execução:** `ParseConfig` decodifica e valida a config de cada nó quando o workflow é publicado. O executor recebe a config já decodificada (`Call.Config`) e faz só a asserção de tipo.
 - **O effect é tentado de novo, a menos que diga o contrário.** Todo erro devolvido pelo `Execute` é tratado como passageiro: o job volta à fila com espera crescente, até 5 tentativas. Um erro que vai se repetir sempre (endereço inválido, 400, 404) volta embrulhado em `nodes.Permanent(err)` e falha o passo na primeira vez. A política está em [04 · Engine](04-engine.md#retries-sick-sick-sick).
+- **`OnUncertain` diz o que fazer quando o effect pode ter acontecido sem confirmação** (o worker morreu no meio): `nodes.Resend` executa de novo (pelo menos uma vez), `nodes.Fail` falha o passo sem chamar o executor (no máximo uma vez). Todo effect declara; os outros kinds não. `Fail` cobre só a tentativa sem resultado e não desliga o retry: o executor de um nó `Fail` que pode ter agido antes de um erro (o timeout depois de enviar) devolve `nodes.Permanent(err)`, senão o retry repete o efeito. Detalhes em [04 · Engine](04-engine.md#tentativas-e-efeito-incerto).
 - **A chave de idempotência vai para o serviço externo.** Ela é a mesma em todas as tentativas, e o `Attempt` diz qual é esta. Destino que aceita chave (o `Idempotency-Key` do Stripe, por exemplo) descarta a repetição.
 - O `input` entra no `Call` com as expressões `{{ }}`.
 - **`Kind`** diz à engine se o nó é o gatilho, `compute` (só calcula sobre o que a execução já tem e roda na hora, sem virar job), `effect` (causa algo fora da engine e vira fronteira de job) ou `end`. `wait` e `join` trazem os kinds deles no M5.
@@ -63,7 +65,7 @@ registry.RegisterEffect(http.Spec, http.NewExecutor(http.Options{AllowPrivateNet
 
 - Registro explícito no `main` em vez de `init()` com efeitos colaterais: as dependências de cada executor (cliente HTTP, mailer) ficam visíveis e injetáveis em testes.
 - Um método por kind: o tipo do argumento já garante o par (compute com `Predicate`, effect com `Executor`, gatilho e fim sem nada), e o compilador do Go rejeita a combinação errada.
-- Cada um cuida do que é seu. A `Spec` valida a própria consistência (`Spec.Validate`: tipo, `ParseConfig`, kind conhecido, ramos só em compute e obrigatórios nele). O registro confere o que só ele sabe: o tipo já registrado, o kind da `Spec` igual ao do método e o executor não nulo. Qualquer falha entra em pânico (`SpecError` ou `RegisterError`) antes de gravar: é erro de programação descoberto na subida, como o `sql.Register` duplicado.
+- Cada um cuida do que é seu. A `Spec` valida a própria consistência (`Spec.Validate`: tipo, `ParseConfig`, kind conhecido, ramos só em compute e obrigatórios nele, `OnUncertain` só em effect e obrigatório nele). O registro confere o que só ele sabe: o tipo já registrado, o kind da `Spec` igual ao do método e o executor não nulo. Qualquer falha entra em pânico (`SpecError` ou `RegisterError`) antes de gravar: é erro de programação descoberto na subida, como o `sql.Register` duplicado.
 - O registro só é montado no `internal/app` quando o primeiro módulo o recebe (o worker, no M3). Até lá, os testes montam o próprio.
 
 ### Tipos de nó do MVP
@@ -119,7 +121,7 @@ registry.RegisterEffect(http.Spec, http.NewExecutor(http.Options{AllowPrivateNet
 Critério de sucesso do projeto: uma pessoa consegue fazer isso só lendo a documentação.
 
 1. Criar um pacote em `internal/modules/nodes/<tipo>`.
-2. Definir a struct de config e a `Spec` (`Type`, `Kind`, `Branches`, `ParseConfig`). O `ParseConfig` valida tudo que dá para validar sem a execução.
+2. Definir a struct de config e a `Spec` (`Type`, `Kind`, `Branches`, `OnUncertain`, `ParseConfig`). O `ParseConfig` valida tudo que dá para validar sem a execução. Um effect escolhe `OnUncertain`: `nodes.Resend` se o destino reconhece a repetição pela chave de idempotência, `nodes.Fail` se repetir duplicaria o efeito. Com `nodes.Fail`, todo erro que pode vir depois de o efeito acontecer volta como `nodes.Permanent(err)`.
 3. Implementar o executor do `Kind`: `Predicate` ou `Executor`. Se tiver efeito colateral, mandar a `Call.IdempotencyKey` ao destino, devolver `nodes.Permanent(err)` para os erros que não adianta repetir, e acrescentar o pacote como exceção na regra `compute-nodes` do `.golangci.yml`.
 4. Registrar no `main`.
 5. Testes: tabela para o parse da config, testes do executor (com o efeito externo simulado, se houver).

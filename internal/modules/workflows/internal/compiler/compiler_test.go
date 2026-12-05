@@ -23,6 +23,7 @@ func (notifier) Execute(context.Context, nodes.Call) (map[string]any, error) {
 var notify = nodes.Spec{
 	Type:        "notify",
 	Kind:        nodes.KindEffect,
+	OnUncertain: nodes.Resend,
 	ParseConfig: func(raw json.RawMessage) (any, error) { return raw, nil },
 }
 

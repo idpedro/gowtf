@@ -119,7 +119,7 @@ No board e nas issues, sempre o nome descritivo junto do nome da música.
 
 **Entregas**
 - Nós `http` e `send_mail` (contra o Mailpit).
-- Chaves de idempotência, registro de `attempting`.
+- Chaves de idempotência, registro das tentativas (`step_attempts`) e a regra de cada tipo de nó para o efeito incerto.
 - Classificação de erros, backoff exponencial com jitter, limite de tentativas, dead letter.
 
 **Pronto quando:** um `kill -9` no meio de um `send_mail` não gera e-mail duplicado no Mailpit (ou, quando o risco é aceito, isso está documentado).
