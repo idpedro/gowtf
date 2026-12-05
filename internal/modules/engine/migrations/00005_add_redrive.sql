@@ -4,6 +4,7 @@ ALTER TABLE jobs
     ADD COLUMN redrive_token bigint  NOT NULL DEFAULT 0;
 
 CREATE UNIQUE INDEX jobs_one_dead_per_run ON jobs (run_id) WHERE status = 'dead';
+CREATE UNIQUE INDEX jobs_one_per_node ON jobs (run_id, node_id) NULLS NOT DISTINCT;
 
 ALTER TABLE step_attempts ADD COLUMN redrive integer NOT NULL DEFAULT 0;
 
@@ -32,6 +33,7 @@ ALTER TABLE step_executions
 
 ALTER TABLE step_attempts DROP COLUMN redrive;
 
+DROP INDEX jobs_one_per_node;
 DROP INDEX jobs_one_dead_per_run;
 
 ALTER TABLE jobs
