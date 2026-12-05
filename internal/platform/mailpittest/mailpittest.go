@@ -11,6 +11,12 @@ import (
 
 const notConfigured = "MAILPIT_URL or NODES_SMTP_ADDR not set"
 
+const (
+	arrival = 5 * time.Second
+	quiet   = time.Second
+	poll    = 20 * time.Millisecond
+)
+
 var client = &http.Client{Timeout: 5 * time.Second}
 
 type Mailpit struct {
@@ -81,12 +87,23 @@ func (m Mailpit) Messages(t testing.TB, messageID string) []Message {
 
 func (m Mailpit) Arrived(t testing.TB, messageID string, n int) []Message {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(arrival)
 	for {
 		got := m.Messages(t, messageID)
 		if len(got) >= n || time.Now().After(deadline) {
 			return got
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(poll)
 	}
+}
+
+// Exactly waits for n messages and then watches the count for a quiet period, so a late duplicate shows up.
+func (m Mailpit) Exactly(t testing.TB, messageID string, n int) []Message {
+	t.Helper()
+	got := m.Arrived(t, messageID, n)
+	for until := time.Now().Add(quiet); len(got) == n && time.Now().Before(until); {
+		time.Sleep(poll)
+		got = m.Messages(t, messageID)
+	}
+	return got
 }

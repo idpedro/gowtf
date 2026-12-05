@@ -1,6 +1,11 @@
 package mailpittest
 
-import "testing"
+import (
+	"fmt"
+	"net/smtp"
+	"testing"
+	"time"
+)
 
 type verdict struct {
 	testing.TB
@@ -46,5 +51,40 @@ func TestNewSkipsOutsideCIAndFailsInCIWithoutMailpit(t *testing.T) {
 				t.Errorf("Mailpit = %+v, want the configured addresses", m)
 			}
 		})
+	}
+}
+
+func send(t *testing.T, m Mailpit, messageID string) {
+	t.Helper()
+	msg := "From: a@exemplo.com\r\nTo: b@exemplo.com\r\nSubject: exactly\r\nMessage-ID: <" + messageID + ">\r\n\r\nbody\r\n"
+	if err := smtp.SendMail(m.SMTPAddr, nil, "a@exemplo.com", []string{"b@exemplo.com"}, []byte(msg)); err != nil {
+		t.Errorf("send %s: %v", messageID, err)
+	}
+}
+
+func TestExactlyCountsADuplicateThatArrivesAfterTheFirstMessage(t *testing.T) {
+	m := New(t)
+	id := fmt.Sprintf("exactly-%d@mailpittest", time.Now().UnixNano())
+	send(t, m, id)
+	late := make(chan struct{})
+	go func() {
+		defer close(late)
+		time.Sleep(quiet / 4)
+		send(t, m, id)
+	}()
+	t.Cleanup(func() { <-late })
+
+	if got := m.Exactly(t, id, 1); len(got) != 2 {
+		t.Errorf("Exactly found %d messages, want the late duplicate counted", len(got))
+	}
+}
+
+func TestExactlyReturnsTheMessagesWhenNoMoreArrive(t *testing.T) {
+	m := New(t)
+	id := fmt.Sprintf("exactly-%d@mailpittest", time.Now().UnixNano())
+	send(t, m, id)
+
+	if got := m.Exactly(t, id, 1); len(got) != 1 || got[0].MessageID != id {
+		t.Errorf("Exactly = %+v, want the one message", got)
 	}
 }

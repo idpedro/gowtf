@@ -149,7 +149,7 @@ func TestAWorkerThatDiesAfterSendingDoesNotSendTheMailAgain(t *testing.T) {
 	if n := dies.calls.Load(); n != 1 {
 		t.Errorf("send_mail executed %d times, want only by the worker that died", n)
 	}
-	if got := m.Arrived(t, messageIDOf(id), 1); len(got) != 1 {
+	if got := m.Exactly(t, messageIDOf(id), 1); len(got) != 1 {
 		t.Errorf("mailpit has %d messages for the run, want exactly 1", len(got))
 	}
 	if j := h.mailJob(t, id); j.status != "dead" || j.lastError == nil || *j.lastError != worker.UncertainEffect {
@@ -177,7 +177,7 @@ func TestARedriveSendsTheUncertainMailAgainWithTheSameMessageID(t *testing.T) {
 	if n := dies.calls.Load(); n != 2 {
 		t.Errorf("send_mail executed %d times, want the dead worker's and the redrive's", n)
 	}
-	if got := m.Arrived(t, messageIDOf(id), 2); len(got) != 2 {
+	if got := m.Exactly(t, messageIDOf(id), 2); len(got) != 2 {
 		t.Errorf("mailpit has %d messages for the run, want 2: the resend is the risk the operator took", len(got))
 	}
 }
