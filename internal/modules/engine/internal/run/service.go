@@ -43,49 +43,66 @@ func (s *Store) Start(ctx context.Context, workspaceID, versionID string, trigge
 	return id, nil
 }
 
-func (s *Store) Claim(ctx context.Context, limit int, lease time.Duration) ([]Job, error) {
+func (s *Store) Claim(ctx context.Context, limit int, lease time.Duration, now time.Time) ([]Job, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
-	var jobs []Job
-	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{}, func(tx pgx.Tx) error {
-		var err error
-		if jobs, err = s.repo.claim(ctx, tx, limit, lease); err != nil || len(jobs) == 0 {
-			return err
-		}
-		if err := s.repo.closeUncertainAttempts(ctx, tx, jobs); err != nil {
-			return err
-		}
-		return s.repo.summarizeAttempts(ctx, tx, jobs)
-	})
-	if err != nil {
+	jobs, err := s.repo.claim(ctx, s.db, limit, lease)
+	if err != nil || len(jobs) == 0 {
 		return nil, err
 	}
-	return jobs, nil
+	summaries, err := s.closeEarlierAttempts(ctx, jobs, now)
+	if err != nil {
+		return nil, errors.Join(err, s.releaseAll(ctx, jobs))
+	}
+	claimed := make([]Job, len(jobs))
+	for i, j := range jobs {
+		sum := summaries[j.ID]
+		j.FinishedAttempts, j.Uncertain = sum.finished, sum.uncertain
+		claimed[i] = j
+	}
+	return claimed, nil
 }
 
-func (s *Store) StartAttempt(ctx context.Context, job Job) error {
-	return s.repo.startAttempt(ctx, s.db, job)
+func (s *Store) closeEarlierAttempts(ctx context.Context, jobs []Job, now time.Time) (map[string]attemptSummary, error) {
+	if err := s.repo.closeUncertainAttempts(ctx, s.db, jobs, now); err != nil {
+		return nil, err
+	}
+	return s.repo.summarizeAttempts(ctx, s.db, jobs)
+}
+
+func (s *Store) releaseAll(ctx context.Context, jobs []Job) error {
+	var errs []error
+	for _, j := range jobs {
+		if _, err := s.repo.release(ctx, s.db, j, 0); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (s *Store) StartAttempt(ctx context.Context, job Job, started time.Time) error {
+	return s.repo.startAttempt(ctx, s.db, job, started)
 }
 
 func (s *Store) ExtendLease(ctx context.Context, job Job, lease time.Duration) (bool, error) {
 	return s.repo.extendLease(ctx, s.db, job, lease)
 }
 
-func (s *Store) Release(ctx context.Context, job Job) (bool, error) {
-	return s.repo.release(ctx, s.db, job)
+func (s *Store) Release(ctx context.Context, job Job, delay time.Duration) (bool, error) {
+	return s.repo.release(ctx, s.db, job, delay)
 }
 
 func (s *Store) Load(ctx context.Context, workspaceID, runID string) (Run, error) {
 	return s.repo.get(ctx, s.db, workspaceID, runID)
 }
 
-func (s *Store) Retry(ctx context.Context, job Job, delay time.Duration, lastError string) error {
+func (s *Store) Retry(ctx context.Context, job Job, delay time.Duration, lastError string, failedAt time.Time) error {
 	return pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{}, func(tx pgx.Tx) error {
 		if err := s.repo.retry(ctx, tx, job, delay, lastError); err != nil {
 			return err
 		}
-		return s.repo.finishAttempt(ctx, tx, job, outcomeRetry, lastError)
+		return s.repo.finishAttempt(ctx, tx, job, outcomeRetry, lastError, failedAt)
 	})
 }
 
@@ -94,12 +111,12 @@ func (s *Store) Commit(ctx context.Context, job Job, before, after kernel.RunSta
 		if err := s.repo.finish(ctx, tx, job); err != nil {
 			return err
 		}
-		step, added := after.Steps[job.NodeID]
-		if _, seen := before.Steps[job.NodeID]; !added || seen {
+		step, ok := jobStep(job, before, after)
+		if !ok {
 			return nil
 		}
 		o, reason := stepOutcome(step)
-		return s.repo.finishAttempt(ctx, tx, job, o, reason)
+		return s.repo.finishAttempt(ctx, tx, job, o, reason, step.Finished)
 	}
 	return s.commit(ctx, job, finish, before, after, cmds)
 }
@@ -109,9 +126,21 @@ func (s *Store) Bury(ctx context.Context, job Job, lastError string, before, aft
 		if err := s.repo.bury(ctx, tx, job, lastError); err != nil {
 			return err
 		}
-		return s.repo.finishAttempt(ctx, tx, job, outcomeFailed, lastError)
+		step, ok := jobStep(job, before, after)
+		if !ok {
+			return nil
+		}
+		return s.repo.finishAttempt(ctx, tx, job, outcomeFailed, lastError, step.Finished)
 	}
 	return s.commit(ctx, job, bury, before, after, cmds)
+}
+
+func jobStep(job Job, before, after kernel.RunState) (kernel.StepResult, bool) {
+	step, added := after.Steps[job.NodeID]
+	if _, seen := before.Steps[job.NodeID]; !added || seen {
+		return kernel.StepResult{}, false
+	}
+	return step, true
 }
 
 func stepOutcome(step kernel.StepResult) (outcome, string) {

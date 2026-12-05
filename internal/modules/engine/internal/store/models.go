@@ -19,6 +19,7 @@ type Job struct {
 	LockedUntil *time.Time
 	Attempt     int32
 	LastError   *string
+	Released    int32
 }
 
 type Run struct {

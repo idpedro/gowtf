@@ -40,17 +40,18 @@ func DefaultOptions() Options {
 
 const (
 	releaseTimeout  = 5 * time.Second
-	uncertainEffect = "uncertain effect: an earlier attempt may have run without recording its result"
+	UncertainEffect = "uncertain effect: an earlier attempt may have run without recording its result"
+	ResultRejected  = "the database rejected the step result"
 )
 
 type queue interface {
-	Claim(ctx context.Context, limit int, lease time.Duration) ([]run.Job, error)
+	Claim(ctx context.Context, limit int, lease time.Duration, now time.Time) ([]run.Job, error)
 	ExtendLease(ctx context.Context, job run.Job, lease time.Duration) (bool, error)
-	Release(ctx context.Context, job run.Job) (bool, error)
+	Release(ctx context.Context, job run.Job, delay time.Duration) (bool, error)
 	Load(ctx context.Context, workspaceID, runID string) (run.Run, error)
-	StartAttempt(ctx context.Context, job run.Job) error
+	StartAttempt(ctx context.Context, job run.Job, started time.Time) error
 	Commit(ctx context.Context, job run.Job, before, after kernel.RunState, cmds []kernel.Command) error
-	Retry(ctx context.Context, job run.Job, delay time.Duration, lastError string) error
+	Retry(ctx context.Context, job run.Job, delay time.Duration, lastError string, failedAt time.Time) error
 	Bury(ctx context.Context, job run.Job, lastError string, before, after kernel.RunState, cmds []kernel.Command) error
 }
 
@@ -89,13 +90,13 @@ func (w *Worker) Run(sigCtx context.Context) error {
 
 	for sigCtx.Err() == nil {
 		limit := min(w.opts.BatchSize, cap(slots)-len(slots))
-		jobs, err := w.store.Claim(procCtx, limit, w.opts.Lease)
+		jobs, err := w.store.Claim(procCtx, limit, w.opts.Lease, w.now())
 		if err != nil {
 			w.log.ErrorContext(sigCtx, "claim jobs", slog.Any("error", err))
 		}
 		if sigCtx.Err() != nil {
 			for _, job := range jobs {
-				w.release(procCtx, job)
+				w.release(procCtx, job, 0)
 			}
 			break
 		}
@@ -152,9 +153,12 @@ func (w *Worker) handle(ctx context.Context, job run.Job) {
 	switch {
 	case err == nil:
 	case ctx.Err() != nil:
-		w.release(ctx, job)
+		w.release(ctx, job, 0)
+	case errors.Is(err, run.ErrLeaseLost):
+		log.WarnContext(ctx, "lease lost, result discarded", slog.Any("error", err))
 	default:
-		w.logFailure(ctx, log, err)
+		log.ErrorContext(ctx, "job failed, returning it to the queue", slog.Any("error", err))
+		w.release(ctx, job, w.opts.PollInterval)
 	}
 }
 
@@ -163,11 +167,55 @@ func (w *Worker) process(ctx context.Context, job run.Job) error {
 	if err != nil {
 		return fmt.Errorf("load run: %w", err)
 	}
-	out, err := w.advance(ctx, job, r)
+	g, err := w.graphs.get(ctx, r.WorkspaceID, r.VersionID)
+	if errors.Is(err, errUnusableVersion) {
+		return w.settle(ctx, job, r.State, advanced{after: r.State.Abort(w.now(), err.Error())})
+	}
+	if err != nil {
+		return err
+	}
+	out, err := w.advance(ctx, job, g, r.State)
 	if err != nil {
 		return fmt.Errorf("advance run: %w", err)
 	}
-	return w.settle(ctx, job, r.State, out)
+	err = w.settle(ctx, job, r.State, out)
+	var rejected *run.RejectedError
+	if !errors.As(err, &rejected) {
+		return err
+	}
+	failure, ok := w.rejectResult(g, job, r.State, out, rejected)
+	if !ok {
+		return err
+	}
+	w.log.WarnContext(ctx, "the database rejected the step result, failing the step",
+		slog.String("job", job.ID), slog.String("run", job.RunID), slog.Any("error", rejected.Err))
+	return w.settle(ctx, job, r.State, failure)
+}
+
+func (w *Worker) rejectResult(g kernel.Graph, job run.Job, before kernel.RunState, out outcome, rejected *run.RejectedError) (outcome, bool) {
+	step, ok := attemptedStep(job, before, out)
+	if !ok {
+		return nil, false
+	}
+	reason := fmt.Sprintf("%s: %v", ResultRejected, rejected.Err)
+	return w.step(g, before, failed(kernel.StepResult{NodeID: job.NodeID, Started: step.Started}, w.now(), reason)), true
+}
+
+func attemptedStep(job run.Job, before kernel.RunState, out outcome) (kernel.StepResult, bool) {
+	var after kernel.RunState
+	switch o := out.(type) {
+	case retry:
+		return o.step, true
+	case advanced:
+		after = o.after
+	case buried:
+		after = o.after
+	}
+	step, added := after.Steps[job.NodeID]
+	if _, seen := before.Steps[job.NodeID]; job.Starts() || !added || seen {
+		return kernel.StepResult{}, false
+	}
+	return step, true
 }
 
 func (w *Worker) settle(ctx context.Context, job run.Job, before kernel.RunState, out outcome) error {
@@ -178,10 +226,11 @@ func (w *Worker) settle(ctx context.Context, job run.Job, before kernel.RunState
 			return fmt.Errorf("commit step: %w", err)
 		}
 	case retry:
-		if err := w.store.Retry(ctx, job, o.delay, o.reason); err != nil {
+		reason := o.step.Error.Message
+		if err := w.store.Retry(ctx, job, o.delay, reason, o.step.Finished); err != nil {
 			return fmt.Errorf("reschedule job: %w", err)
 		}
-		log.InfoContext(ctx, "step failed, retrying", slog.Duration("delay", o.delay), slog.String("error", o.reason))
+		log.InfoContext(ctx, "step failed, retrying", slog.Duration("delay", o.delay), slog.String("error", reason))
 	case buried:
 		if err := w.store.Bury(ctx, job, o.reason, before, o.after, o.cmds); err != nil {
 			return fmt.Errorf("move job to the dead letter: %w", err)
@@ -191,73 +240,77 @@ func (w *Worker) settle(ctx context.Context, job run.Job, before kernel.RunState
 	return nil
 }
 
-func (w *Worker) release(ctx context.Context, job run.Job) {
+func (w *Worker) release(ctx context.Context, job run.Job, delay time.Duration) {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
 	defer cancel()
 	log := w.log.With(slog.String("job", job.ID), slog.String("run", job.RunID))
-	ok, err := w.store.Release(cleanup, job)
+	ok, err := w.store.Release(cleanup, job, delay)
 	switch {
 	case err != nil:
 		log.ErrorContext(cleanup, "release job, it returns to the queue when its lease expires", slog.Any("error", err))
 	case ok:
-		log.InfoContext(cleanup, "job released")
+		log.InfoContext(cleanup, "job released", slog.Duration("delay", delay))
 	}
 }
 
-func (w *Worker) logFailure(ctx context.Context, log *slog.Logger, err error) {
-	if errors.Is(err, run.ErrLeaseLost) {
-		log.WarnContext(ctx, "lease lost, result discarded", slog.Any("error", err))
-		return
-	}
-	log.ErrorContext(ctx, "job failed, it returns to the queue when its lease expires", slog.Any("error", err))
-}
-
-func (w *Worker) advance(ctx context.Context, job run.Job, r run.Run) (outcome, error) {
-	if claims := job.ClaimsWithoutResult(); claims > int64(w.opts.CrashLimit) {
-		reason := crashed(job, claims)
-		return buried{reason: reason, after: r.State.Abort(w.now(), reason)}, nil
-	}
-	g, err := w.graphs.get(ctx, r.WorkspaceID, r.VersionID)
-	if errors.Is(err, errUnusableVersion) {
-		return advanced{after: r.State.Abort(w.now(), err.Error())}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
+func (w *Worker) advance(ctx context.Context, job run.Job, g kernel.Graph, state kernel.RunState) (outcome, error) {
+	claims := job.ClaimsWithoutResult()
+	crashing := claims > int64(w.opts.CrashLimit)
 	if job.Starts() {
-		return w.step(g, r.State, kernel.StepResult{}), nil
+		if crashing {
+			reason := CrashReason(job, claims)
+			return buried{reason: reason, after: state.Abort(w.now(), reason)}, nil
+		}
+		return w.step(g, state, kernel.StepResult{}), nil
 	}
 
-	if !r.State.Awaits(job.NodeID) {
-		return advanced{after: r.State}, nil
+	if !state.Awaits(job.NodeID) {
+		return advanced{after: state}, nil
 	}
 	n, ok := g.Node(job.NodeID)
 	if !ok {
-		return advanced{after: r.State.Abort(w.now(), fmt.Sprintf("node %q not found", job.NodeID))}, nil
+		return advanced{after: state.Abort(w.now(), fmt.Sprintf("node %q not found", job.NodeID))}, nil
+	}
+	if crashing {
+		reason := CrashReason(job, claims)
+		now := w.now()
+		final := w.step(g, state, failed(kernel.StepResult{NodeID: n.ID, Started: now}, now, reason))
+		return buried{reason: reason, after: final.after, cmds: final.cmds}, nil
 	}
 	if job.Uncertain {
-		log := w.log.With(slog.String("job", job.ID), slog.String("run", job.RunID), slog.String("node", n.ID))
-		if spec, _ := w.registry.Spec(n.Type); spec.OnUncertain == nodes.Fail {
-			log.WarnContext(ctx, "uncertain effect, failing the step without running it")
-			now := w.now()
-			return w.step(g, r.State, failed(kernel.StepResult{NodeID: n.ID, Started: now}, now, uncertainEffect)), nil
+		if out, stop := w.uncertain(ctx, job, g, state, n); stop {
+			return out, nil
 		}
-		log.InfoContext(ctx, "uncertain effect, running it again")
 	}
 	a, err := w.execute(ctx, job, n)
 	if err != nil {
 		return nil, err
 	}
 	if !a.transient {
-		return w.step(g, r.State, a.step), nil
+		return w.step(g, state, a.step), nil
 	}
 	reason := a.step.Error.Message
 	if !w.opts.Retry.exhausted(job.Attempt) {
-		return retry{delay: w.opts.Retry.backoff(job.Attempt), reason: reason}, nil
+		return retry{delay: w.opts.Retry.backoff(job.Attempt), step: a.step}, nil
 	}
 	a.step.Error = &kernel.StepError{Message: fmt.Sprintf("gave up after %d attempts: %s", job.Attempt, reason)}
-	final := w.step(g, r.State, a.step)
+	final := w.step(g, state, a.step)
 	return buried{reason: reason, after: final.after, cmds: final.cmds}, nil
+}
+
+func (w *Worker) uncertain(ctx context.Context, job run.Job, g kernel.Graph, state kernel.RunState, n kernel.Node) (outcome, bool) {
+	log := w.log.With(slog.String("job", job.ID), slog.String("run", job.RunID), slog.String("node", n.ID))
+	now := w.now()
+	spec, ok := w.registry.Spec(n.Type)
+	if !ok {
+		return w.step(g, state, failed(kernel.StepResult{NodeID: n.ID, Started: now}, now, fmt.Sprintf("no spec registered for type %q", n.Type))), true
+	}
+	if spec.OnUncertain == nodes.Fail {
+		log.WarnContext(ctx, "uncertain effect, failing the step without running it")
+		return w.step(g, state, failed(kernel.StepResult{NodeID: n.ID, Started: now}, now, UncertainEffect)), true
+	}
+	log.InfoContext(ctx, "uncertain effect, running it again")
+	return nil, false
 }
 
 func (w *Worker) step(g kernel.Graph, state kernel.RunState, in kernel.StepResult) advanced {
@@ -271,7 +324,7 @@ func (w *Worker) execute(ctx context.Context, job run.Job, n kernel.Node) (attem
 	if !ok {
 		return attempt{step: failed(step, w.now(), fmt.Sprintf("no executor registered for type %q", n.Type))}, nil
 	}
-	if err := w.store.StartAttempt(ctx, job); err != nil {
+	if err := w.store.StartAttempt(ctx, job, step.Started); err != nil {
 		return attempt{}, fmt.Errorf("record attempt: %w", err)
 	}
 
@@ -330,7 +383,7 @@ func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelFunc, job r
 	}
 }
 
-func crashed(job run.Job, claims int64) string {
+func CrashReason(job run.Job, claims int64) string {
 	what := "the start of the run"
 	if !job.Starts() {
 		what = fmt.Sprintf("node %q", job.NodeID)

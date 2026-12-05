@@ -5,7 +5,7 @@ CREATE TABLE step_attempts (
     node_id      text        NOT NULL,
     attempt      integer     NOT NULL,
     lease_token  bigint      NOT NULL,
-    started_at   timestamptz NOT NULL DEFAULT now(),
+    started_at   timestamptz NOT NULL,
     finished_at  timestamptz,
     outcome      text        CHECK (outcome IN ('completed', 'failed', 'retry', 'uncertain')),
     error        text,

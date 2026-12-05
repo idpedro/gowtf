@@ -19,8 +19,8 @@ type advanced struct {
 }
 
 type retry struct {
-	delay  time.Duration
-	reason string
+	delay time.Duration
+	step  kernel.StepResult
 }
 
 type buried struct {

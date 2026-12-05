@@ -2,6 +2,7 @@ package run
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/idpedro/gowtf/internal/modules/engine/internal/kernel"
 )
@@ -11,6 +12,16 @@ var (
 	ErrLeaseLost = errors.New("lease lost: another worker owns this job")
 )
 
+type RejectedError struct {
+	Err error
+}
+
+func (e *RejectedError) Error() string {
+	return fmt.Sprintf("run: the database rejected the data: %v", e.Err)
+}
+
+func (e *RejectedError) Unwrap() error { return e.Err }
+
 type Job struct {
 	ID               string
 	WorkspaceID      string
@@ -18,6 +29,7 @@ type Job struct {
 	NodeID           string
 	LeaseToken       int64
 	Attempt          int
+	Released         int
 	FinishedAttempts int
 	Uncertain        bool
 }
@@ -26,7 +38,9 @@ func (j Job) Starts() bool { return j.NodeID == "" }
 
 func (j Job) IdempotencyKey() string { return kernel.IdempotencyKey(j.RunID, j.NodeID) }
 
-func (j Job) ClaimsWithoutResult() int64 { return j.LeaseToken - int64(j.FinishedAttempts) }
+func (j Job) ClaimsWithoutResult() int64 {
+	return j.LeaseToken - int64(j.Released) - int64(j.FinishedAttempts)
+}
 
 type outcome string
 

@@ -14,12 +14,24 @@ const (
 	KindEnd     Kind = "end"
 )
 
+func (k Kind) known() bool {
+	switch k {
+	case KindTrigger, KindCompute, KindEffect, KindEnd:
+		return true
+	}
+	return false
+}
+
 type UncertainRule string
 
 const (
 	Resend UncertainRule = "resend"
 	Fail   UncertainRule = "fail"
 )
+
+func (r UncertainRule) known() bool {
+	return r == Resend || r == Fail
+}
 
 type Spec struct {
 	Type        string
@@ -64,9 +76,7 @@ func (s Spec) Validate() error {
 		return &SpecError{Type: s.Type, Reason: SpecReasonNoParser}
 	}
 
-	switch s.Kind {
-	case KindTrigger, KindCompute, KindEffect, KindEnd:
-	default:
+	if !s.Kind.known() {
 		return &SpecError{Type: s.Type, Reason: SpecReasonUnknownKind, Detail: fmt.Sprintf("%q", s.Kind)}
 	}
 
@@ -80,11 +90,10 @@ func (s Spec) Validate() error {
 	switch {
 	case s.Kind != KindEffect && s.OnUncertain != "":
 		return &SpecError{Type: s.Type, Reason: SpecReasonUncertainOnlyEffect}
-	case s.Kind != KindEffect, s.OnUncertain == Resend, s.OnUncertain == Fail:
-		return nil
-	case s.OnUncertain == "":
+	case s.Kind == KindEffect && s.OnUncertain == "":
 		return &SpecError{Type: s.Type, Reason: SpecReasonNoUncertainRule}
-	default:
+	case s.Kind == KindEffect && !s.OnUncertain.known():
 		return &SpecError{Type: s.Type, Reason: SpecReasonUnknownUncertain, Detail: fmt.Sprintf("%q", s.OnUncertain)}
 	}
+	return nil
 }

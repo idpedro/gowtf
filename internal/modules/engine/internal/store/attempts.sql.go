@@ -7,30 +7,38 @@ package store
 
 import (
 	"context"
+	"time"
 )
 
 const closeUncertainAttempts = `-- name: CloseUncertainAttempts :exec
 UPDATE step_attempts a
-SET finished_at = now(), outcome = 'uncertain'
+SET finished_at = $1::timestamptz, outcome = 'uncertain'
 FROM jobs j
-WHERE j.id = ANY($1::uuid[])
+WHERE (j.id, j.workspace_id) IN (SELECT unnest($2::uuid[]), unnest($3::text[]))
   AND a.workspace_id = j.workspace_id AND a.run_id = j.run_id AND a.node_id = j.node_id
   AND a.lease_token < j.lease_token AND a.finished_at IS NULL
 `
 
-func (q *Queries) CloseUncertainAttempts(ctx context.Context, jobIds []string) error {
-	_, err := q.db.Exec(ctx, closeUncertainAttempts, jobIds)
+type CloseUncertainAttemptsParams struct {
+	Now          time.Time
+	JobIds       []string
+	WorkspaceIds []string
+}
+
+func (q *Queries) CloseUncertainAttempts(ctx context.Context, arg CloseUncertainAttemptsParams) error {
+	_, err := q.db.Exec(ctx, closeUncertainAttempts, arg.Now, arg.JobIds, arg.WorkspaceIds)
 	return err
 }
 
 const finishAttempt = `-- name: FinishAttempt :exec
 UPDATE step_attempts
-SET finished_at = now(), outcome = $1::text, error = $2::text
-WHERE workspace_id = $3 AND run_id = $4 AND node_id = $5
-  AND lease_token = $6 AND finished_at IS NULL
+SET finished_at = $1::timestamptz, outcome = $2::text, error = $3::text
+WHERE workspace_id = $4 AND run_id = $5 AND node_id = $6
+  AND lease_token = $7 AND finished_at IS NULL
 `
 
 type FinishAttemptParams struct {
+	FinishedAt  time.Time
 	Outcome     string
 	Error       *string
 	WorkspaceID string
@@ -41,6 +49,7 @@ type FinishAttemptParams struct {
 
 func (q *Queries) FinishAttempt(ctx context.Context, arg FinishAttemptParams) error {
 	_, err := q.db.Exec(ctx, finishAttempt,
+		arg.FinishedAt,
 		arg.Outcome,
 		arg.Error,
 		arg.WorkspaceID,
@@ -52,20 +61,28 @@ func (q *Queries) FinishAttempt(ctx context.Context, arg FinishAttemptParams) er
 }
 
 const startAttempt = `-- name: StartAttempt :execrows
-INSERT INTO step_attempts (workspace_id, run_id, node_id, attempt, lease_token)
-SELECT j.workspace_id, j.run_id, j.node_id, j.attempt, j.lease_token
+INSERT INTO step_attempts (workspace_id, run_id, node_id, attempt, lease_token, started_at)
+SELECT j.workspace_id, j.run_id, j.node_id, j.attempt, j.lease_token, $1::timestamptz
 FROM jobs j
-WHERE j.id = $1 AND j.lease_token = $2 AND j.status = 'running' AND j.node_id IS NOT NULL
+WHERE j.id = $2 AND j.workspace_id = $3 AND j.lease_token = $4
+  AND j.status = 'running' AND j.node_id IS NOT NULL
 FOR SHARE
 `
 
 type StartAttemptParams struct {
-	ID         string
-	LeaseToken int64
+	StartedAt   time.Time
+	ID          string
+	WorkspaceID string
+	LeaseToken  int64
 }
 
 func (q *Queries) StartAttempt(ctx context.Context, arg StartAttemptParams) (int64, error) {
-	result, err := q.db.Exec(ctx, startAttempt, arg.ID, arg.LeaseToken)
+	result, err := q.db.Exec(ctx, startAttempt,
+		arg.StartedAt,
+		arg.ID,
+		arg.WorkspaceID,
+		arg.LeaseToken,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -78,9 +95,14 @@ SELECT j.id,
        count(*) FILTER (WHERE a.outcome = 'uncertain')::integer AS uncertain
 FROM jobs j
 JOIN step_attempts a ON a.workspace_id = j.workspace_id AND a.run_id = j.run_id AND a.node_id = j.node_id
-WHERE j.id = ANY($1::uuid[])
+WHERE (j.id, j.workspace_id) IN (SELECT unnest($1::uuid[]), unnest($2::text[]))
 GROUP BY j.id
 `
+
+type SummarizeAttemptsParams struct {
+	JobIds       []string
+	WorkspaceIds []string
+}
 
 type SummarizeAttemptsRow struct {
 	ID        string
@@ -88,8 +110,8 @@ type SummarizeAttemptsRow struct {
 	Uncertain int32
 }
 
-func (q *Queries) SummarizeAttempts(ctx context.Context, jobIds []string) ([]SummarizeAttemptsRow, error) {
-	rows, err := q.db.Query(ctx, summarizeAttempts, jobIds)
+func (q *Queries) SummarizeAttempts(ctx context.Context, arg SummarizeAttemptsParams) ([]SummarizeAttemptsRow, error) {
+	rows, err := q.db.Query(ctx, summarizeAttempts, arg.JobIds, arg.WorkspaceIds)
 	if err != nil {
 		return nil, err
 	}
