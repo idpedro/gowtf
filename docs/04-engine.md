@@ -351,7 +351,19 @@ Enquanto os grafos forem lineares, cada execução tem um job de cada vez: dois 
 
 O caso difícil: o provedor aceitou o e-mail e o processo morreu antes de registrar. No retry:
 - **Destino aceita chave de idempotência** (o Stripe aceita): manda a mesma chave, o destino descarta o repetido. Fica efetivamente uma vez.
-- **Destino não aceita** (a API de envio do SendGrid não aceita): a tentativa é registrada antes de enviar. Se outro worker encontrar uma tentativa sem resultado, o efeito pode ter acontecido, e o tipo de nó decide: repetir (aceitar o risco de duplicar) ou parar e avisar (aceitar o risco de perder, com a falha visível). Consultar o provedor por um campo com a chave fica para quando um nó precisar. Como funciona: [Tentativas e efeito incerto](#tentativas-e-efeito-incerto).
+- **Destino não aceita** (o SMTP, a API de envio do SendGrid): a tentativa é registrada antes de enviar. Se outro worker encontrar uma tentativa sem resultado, o efeito pode ter acontecido, e o tipo de nó decide: repetir (aceitar o risco de duplicar) ou parar e avisar (aceitar o risco de perder, com a falha visível). Consultar o provedor por um campo com a chave fica para quando um nó precisar. Como funciona: [Tentativas e efeito incerto](#tentativas-e-efeito-incerto); a decisão está no [ADR 0011](adr/0011-uncertain-effect-per-node-type.md).
+
+O caso concreto é o `send_mail`, que declara `nodes.Fail`. O que ele garante, por momento da falha:
+
+| Quando a falha acontece | O que a engine sabe | Desfecho |
+|---|---|---|
+| Antes do ponto final do `DATA` (conexão recusada, 4xx no `MAIL FROM`, `RCPT TO` ou `DATA`, queda antes de mandar a mensagem) | O servidor não tem a mensagem | Erro passageiro: o job volta à fila, com as [regras de retry](#retries-sick-sick-sick) |
+| O servidor responde 5xx (endereço inexistente, mensagem recusada) | Recusou e vai recusar de novo | Erro definitivo: a execução falha na hora |
+| O servidor responde 4xx ao ponto final | Não aceitou a mensagem | Erro passageiro |
+| Depois do ponto final, sem resposta 4xx ou 5xx (queda, timeout) | O servidor pode ter aceitado | Erro definitivo, `sendmail.ErrUncertainDelivery`: a execução falha sem reenviar |
+| O worker morre no meio | Há uma tentativa sem resultado | A regra `Fail`: o próximo claim falha o passo sem chamar o executor, com o motivo de efeito incerto, e o job vai para a dead letter |
+
+O `Message-ID` de cada e-mail vem da chave de idempotência e é o mesmo em todas as tentativas e no redrive. O servidor não deduplica por ele, mas é por ele que se acha a mensagem e se contam as duplicatas (os testes contam no Mailpit).
 
 Armadilhas descartadas:
 - Colocar o envio e o update na mesma transação do banco: efeitos externos não participam da transação.
@@ -383,11 +395,13 @@ O Wait só lê o contexto se a duração depender de um dado ("espera até `{{ t
 
 | Erro | Exemplos | Tratamento |
 |---|---|---|
-| Transitório | Timeout, 5xx, 429 | O job volta à fila com espera crescente, até o limite de tentativas |
-| Permanente | 400, 401, 404, endereço inválido | Falha o passo na hora; execução `failed` com o erro visível |
+| Transitório | Timeout, HTTP 5xx, 429, SMTP 4xx, servidor fora do ar | O job volta à fila com espera crescente, até o limite de tentativas |
+| Permanente | HTTP 400, 401, 404, SMTP 5xx, endereço inválido, entrega incerta de um nó `Fail` | Falha o passo na hora; execução `failed` com o erro visível |
 | Esgotou as tentativas | — | Job na *dead letter* com o último erro; execução `failed` com o número de tentativas no motivo |
 
 **Todo erro é transitório, a menos que o tipo de nó diga o contrário.** Tentar de novo por engano custa um atraso; desistir por engano perde o efeito. O executor marca o erro definitivo com `nodes.Permanent(err)`, e o worker classifica com `errors.As` (o `Permanent` pode estar embrulhado em outros erros).
+
+A exceção é o nó que não pode repetir o efeito (`OnUncertain: nodes.Fail`). Para ele, repetir por engano duplica o efeito, então o erro que pode ter vindo depois do efeito é definitivo: o `send_mail` devolve `nodes.Permanent` para a queda ou o timeout depois de mandar a mensagem inteira. Só o que acontece antes de o servidor ter a mensagem é passageiro.
 
 **Tentar de novo é assunto da fila, não do kernel.** O worker transforma o resultado do effect num de três desfechos, e cada um tem a sua escrita, sempre com o `lease_token` no `WHERE`:
 
@@ -437,9 +451,10 @@ Quem decide entre repetir e parar é o tipo de nó, não quem monta o workflow, 
 | Regra | Garante | Quando há tentativa incerta | Exemplo |
 |---|---|---|---|
 | `nodes.Resend` | Pelo menos uma vez | Executa de novo, com a mesma chave de idempotência e o mesmo `Attempt` | `http` com chave de idempotência |
-| `nodes.Fail` | No máximo uma vez | Não chama o executor: o kernel recebe o passo falho "uncertain effect", a execução termina `failed` e o job vai para a dead letter | `send_mail` |
+| `nodes.Fail` | No máximo uma vez | Não chama o executor: o kernel recebe o passo falho "uncertain effect", a execução termina `failed` e o job vai para a dead letter | `send_mail` (SMTP não tem chave de idempotência) |
 
-- **`Fail` cobre só a tentativa sem resultado.** Ele não impede o retry do PED-16: um erro devolvido pelo `Execute` continua passageiro, e o job volta à fila e executa de novo. O executor de um nó `Fail` que pode ter agido antes de um erro (o timeout depois de enviar, por exemplo) tem que devolver `nodes.Permanent(err)`; senão o retry repete o efeito.
+- **`Fail` cobre só a tentativa sem resultado.** Ele não impede o retry: um erro devolvido pelo `Execute` continua passageiro, e o job volta à fila e executa de novo. O executor de um nó `Fail` que pode ter agido antes de um erro (o timeout depois de enviar, por exemplo) tem que devolver `nodes.Permanent(err)`; senão o retry repete o efeito.
+- **As duas incertezas terminam diferente.** A que a engine vê (o worker morreu, a tentativa ficou aberta) manda o job para a dead letter, e o redrive a reabre. A que o executor vê (a conexão caiu depois de enviar) é um erro definitivo: o job termina `done`, e o redrive recusa, como todo erro definitivo. Os dois falham sem reenviar; só o primeiro pode ser reaberto pela pessoa. O motivo está no [ADR 0011](adr/0011-uncertain-effect-per-node-type.md).
 - O claim devolve no job se ele tem alguma tentativa `uncertain` (`Job.Uncertain`), contando as fechadas em claims anteriores. Assim, um worker que fechou a tentativa e morreu antes de gravar a falha não deixa o próximo executar um nó `Fail`.
 - A falha por efeito incerto fica visível para alguém decidir. Por isso o job vai para a dead letter (`Bury`, com o `last_error` "uncertain effect"), como as tentativas esgotadas: quem decide que o efeito pode ser repetido faz o [redrive](#redrive-reabrir-uma-execução-que-desistiu).
 - Um effect sem `OnUncertain` não sobe: o `Spec.Validate` recusa (`SpecReasonNoUncertainRule`), e o registro entra em pânico na subida apontando o tipo.
@@ -490,7 +505,7 @@ Só reabre uma run `failed` cujo job do nó que falhou está na **dead letter**.
 | Falha | Job | Redrive |
 |---|---|---|
 | Tentativas esgotadas | `dead` | Sim |
-| Efeito incerto num nó `Fail` | `dead` | Sim: a regra "não repetir" impede a repetição automática; a repetição decidida por uma pessoa é o caminho previsto |
+| Efeito incerto num nó `Fail` | `dead` | Sim: a regra "não repetir" impede a repetição automática; a repetição decidida por uma pessoa é o caminho previsto. No `send_mail`, o e-mail sai de novo com o mesmo `Message-ID` |
 | Limite de crashes | `dead` | Sim |
 | Limite de crashes no job de início | `dead`, sem nó | Não: a run não falhou num nó |
 | Erro definitivo (`nodes.Permanent`) | `done` | Não |
@@ -542,6 +557,7 @@ A regra fica na query, e não no kernel ou no repositório, porque a série é u
 ### Riscos que a pessoa assume
 
 - **Worker vivo no meio do effect.** Um worker congelado (pausa longa do processo, rede presa) pode estar vivo, no meio do effect, quando a pessoa reabre a run. O fencing protege o estado: o resultado dele volta com `ErrLeaseLost` e não é gravado. O effect, porém, pode acontecer duas vezes, uma pelo worker antigo e outra pela série nova. Esse é o risco da decisão humana: quem reabre afirma que o efeito pode ser repetido.
+- **E-mail repetido.** Reabrir um `send_mail` que parou por efeito incerto reenvia o e-mail. Se o primeiro tinha saído, o cliente recebe dois, com o mesmo `Message-ID`. É o risco que a pessoa assume ([ADR 0011](adr/0011-uncertain-effect-per-node-type.md)).
 - **Mesma chave de idempotência.** A série nova manda a mesma chave (`run_id:node_id`). É de propósito: no efeito incerto, o destino que reconhece a chave descarta a repetição, e é isso que torna o redrive seguro nesse caso. O efeito colateral é que um destino que guarda a resposta de erro por chave devolveria a falha antiga para a série nova; nesse destino, o redrive não resolve sem trocar a chave, e trocar a chave fica fora do redrive.
 - **Um único nó esperado (M5).** O `Reopen` e a leitura pela série assumem um único `Current` e no máximo um job `dead` por run. Os ramos paralelos (M5) quebram as duas coisas e precisam rever o redrive.
 

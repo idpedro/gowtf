@@ -42,8 +42,13 @@ func Permanent(err error) error // marca o erro como definitivo; Permanent(nil) 
 ```
 
 - **Os erros aparecem na publicação, não na execução:** `ParseConfig` decodifica e valida a config de cada nó quando o workflow é publicado. O executor recebe a config já decodificada (`Call.Config`) e faz só a asserção de tipo.
-- **O effect é tentado de novo, a menos que diga o contrário.** Todo erro devolvido pelo `Execute` é tratado como passageiro: o job volta à fila com espera crescente, até 5 tentativas. Um erro que vai se repetir sempre (endereço inválido, 400, 404) volta embrulhado em `nodes.Permanent(err)` e falha o passo na primeira vez. A política está em [04 · Engine](04-engine.md#retries-sick-sick-sick).
-- **`OnUncertain` diz o que fazer quando o effect pode ter acontecido sem confirmação** (o worker morreu no meio): `nodes.Resend` executa de novo (pelo menos uma vez), `nodes.Fail` falha o passo sem chamar o executor (no máximo uma vez) e deixa o job na dead letter, para uma pessoa decidir pelo redrive. Todo effect declara; os outros kinds não. `Fail` cobre só a tentativa sem resultado e não desliga o retry: o executor de um nó `Fail` que pode ter agido antes de um erro (o timeout depois de enviar) devolve `nodes.Permanent(err)`, senão o retry repete o efeito. Detalhes em [04 · Engine](04-engine.md#tentativas-e-efeito-incerto).
+- **O effect é tentado de novo, a menos que diga o contrário.** Todo erro devolvido pelo `Execute` é tratado como passageiro: o job volta à fila com espera crescente, até 5 tentativas. Um erro que vai se repetir sempre (endereço inválido, HTTP 400 ou 404, SMTP 5xx) volta embrulhado em `nodes.Permanent(err)` e falha o passo na primeira vez. Também é definitivo, num nó `Fail`, o erro que pode ter vindo depois do efeito. A política está em [04 · Engine](04-engine.md#retries-sick-sick-sick).
+- **`OnUncertain` diz o que fazer quando o effect pode ter acontecido sem confirmação** (o worker morreu no meio): `nodes.Resend` executa de novo (pelo menos uma vez), `nodes.Fail` falha o passo sem chamar o executor (no máximo uma vez) e deixa o job na dead letter, para uma pessoa decidir pelo redrive. Todo effect declara; os outros kinds não. `Fail` cobre só a tentativa sem resultado e não desliga o retry: o executor de um nó `Fail` que pode ter agido antes de um erro (o timeout depois de enviar) devolve `nodes.Permanent(err)`, senão o retry repete o efeito. Detalhes em [04 · Engine](04-engine.md#tentativas-e-efeito-incerto) e no [ADR 0011](adr/0011-uncertain-effect-per-node-type.md).
+
+| Tipo | `OnUncertain` | Por quê | Erro definitivo |
+|---|---|---|---|
+| `http` | `Resend` | Toda chamada leva `Idempotency-Key`; o destino que a respeita descarta a repetição | 4xx (menos 408 e 429), endereço bloqueado, redirect recusado, certificado que não verifica |
+| `send_mail` | `Fail` | O SMTP não tem chave de idempotência; um e-mail repetido chega duas vezes | 5xx em qualquer etapa; erro depois do ponto final do `DATA` sem resposta 4xx ou 5xx (entrega incerta) |
 - **A chave de idempotência vai para o serviço externo.** Ela é a mesma em todas as tentativas, e o `Attempt` diz qual é esta. Destino que aceita chave (o `Idempotency-Key` do Stripe, por exemplo) descarta a repetição.
 - O `input` entra no `Call` com as expressões `{{ }}`.
 - **`Kind`** diz à engine se o nó é o gatilho, `compute` (só calcula sobre o que a execução já tem e roda na hora, sem virar job), `effect` (causa algo fora da engine e vira fronteira de job) ou `end`. `wait` e `join` trazem os kinds deles no M5.
@@ -61,6 +66,7 @@ registry.RegisterTrigger(trigger.Spec)
 registry.RegisterCompute(condition.Spec, condition.Predicate{})
 registry.RegisterEnd(end.Spec)
 registry.RegisterEffect(http.Spec, http.NewExecutor(http.Options{AllowPrivateNetworks: cfg.NodesHTTPAllowPrivateNetworks}))
+registry.RegisterEffect(sendmail.Spec, sendmail.NewExecutor(sendmail.Options{Addr: cfg.NodesSMTPAddr, Now: time.Now}))
 ```
 
 - Registro explícito no `main` em vez de `init()` com efeitos colaterais: as dependências de cada executor (cliente HTTP, mailer) ficam visíveis e injetáveis em testes.
@@ -116,15 +122,40 @@ registry.RegisterEffect(http.Spec, http.NewExecutor(http.Options{AllowPrivateNet
 - **Proteção contra SSRF, ligada por padrão.** Um workflow não pode usar a engine para alcançar a rede de quem a hospeda. A checagem fica no `Control` do `net.Dialer`, que roda com o IP final, depois do DNS e antes de conectar: vale para um domínio que aponta para `127.0.0.1`, para cada redirect e para DNS rebinding. Bloqueados: loopback, redes privadas (inclui a ULA do IPv6), link-local (inclui o `169.254.169.254` dos metadados da nuvem), endereço não especificado, `0.0.0.0/8`, `100.64.0.0/10` (CGNAT, onde ficam os metadados de algumas nuvens), multicast, as faixas de uso especial da IANA que não são internet pública (`192.0.0.0/24`, as de documentação `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24` e `2001:db8::/32`, a de benchmark `198.18.0.0/15`, a reservada `240.0.0.0/4`, que inclui o broadcast `255.255.255.255`, e o site-local `fec0::/10`) e todas as formas de IPv4 dentro de IPv6: mapeado (`::ffff:0:0/96`), compatível (`::/96`), NAT64 (`64:ff9b::/96` e `64:ff9b:1::/48`), 6to4 (`2002::/16`) e Teredo (`2001::/32`). Essas faixas são recusadas inteiras, mesmo com o IPv4 embutido público: quem traduz entrega no IPv4 embutido, que pode ser privado, e recusar a faixa poupa decodificar cada forma. A recusa é definitiva (`http.ErrBlockedAddress`). O transporte ignora `HTTP_PROXY`: com um proxy, o IP checado seria o do proxy, não o do destino.
 - **`NODES_HTTP_ALLOW_PRIVATE_NETWORKS=true` desliga a proteção**, só para dev (chamar um serviço em `localhost`). O worker, que é quem faz as chamadas, avisa no log na subida quando ela está desligada; a API não avisa, para o aviso sair uma vez só no `task dev`.
 
+**`send_mail`** (`nodes/sendmail`): envia um e-mail em texto puro pelo servidor SMTP de `NODES_SMTP_ADDR` (em dev, o Mailpit do Compose, que guarda os e-mails sem entregar a ninguém).
+
+```json
+{
+  "from": "Loja <loja@exemplo.com>",
+  "to": "cliente@exemplo.com",
+  "subject": "Pedido confirmado",
+  "text": "Obrigado pela compra."
+}
+```
+
+- **Validada na publicação:** `from` e `to` são um endereço cada, lido pelo `net/mail.ParseAddress` (aceita `Nome <endereco>`; uma lista é recusada); `subject` é obrigatório e não pode ser só espaço; `text` é opcional. `from`, `to` e `subject` não podem ter CR, LF nem NUL, que abririam um header novo (`Bcc:`) dentro da mensagem; `text` não pode ter NUL. Campo desconhecido é recusado. O erro aponta o campo (`sendmail.ConfigError{Field, Reason, Detail}`, com o catálogo `sendmail.ConfigReason*`): `node "mail": invalid config: sendmail: to: is not an e-mail address: ...`.
+- **A mensagem** leva `From`, `To`, `Subject` (codificado em `=?utf-8?q?...?=` quando não é ASCII), `Message-ID`, `Date`, `MIME-Version: 1.0`, `Content-Type: text/plain; charset=utf-8` e o corpo em quoted-printable, que mantém as linhas curtas e o UTF-8 intacto. O ponto no começo de uma linha do corpo é duplicado no envio pelo `smtp.Client.Data`, então uma linha só com `.` não encerra a mensagem antes da hora. O `Date` vem do relógio injetado (`sendmail.Options.Now`): o pacote continua sob o forbidigo, como os nós compute.
+- **Saída:** `{ "message_id": "<hash>@gowtf" }`, sem os `<>`. O `Message-ID` é um hash da chave de idempotência (`run_id:node_id`): igual em todas as tentativas e no redrive, diferente entre execuções. É por ele que se acha a mensagem no servidor (no Mailpit, a busca `message-id:<id>`).
+- **`OnUncertain: nodes.Fail`.** Se o worker morre no meio do envio, o próximo claim falha o passo com o motivo de efeito incerto, sem chamar o executor; a execução termina `failed` e o job fica na dead letter. Reenviar é decisão de quem opera, pelo redrive, e o e-mail sai de novo com o mesmo `Message-ID`.
+- **Classificação dos erros**, pela semântica do SMTP e pelo momento:
+  - Antes de o servidor ter a mensagem (conexão recusada, 4xx na saudação, no `MAIL FROM`, no `RCPT TO` ou no `DATA`, queda antes do ponto final): passageiro, segue as [regras de retry](04-engine.md#retries-sick-sick-sick).
+  - 5xx em qualquer etapa (endereço inexistente, mensagem recusada): definitivo.
+  - Resposta ao ponto final do `DATA`: 2xx é sucesso, 4xx é passageiro, 5xx é definitivo.
+  - Qualquer outro erro depois do ponto final (a conexão cai, a resposta não chega no prazo): o servidor pode ter aceitado, então é definitivo, com `sendmail.ErrUncertainDelivery`. Sem isso, o retry reenviaria o e-mail.
+  - Erro no `QUIT`, depois de o servidor aceitar, não falha o passo.
+- **Prazo de 30s por envio** (`sendmail.DefaultTimeout`), contado junto com o prazo do contexto: vence o que acabar primeiro. O `net/smtp` não recebe `context`, então o executor disca com `net.Dialer.DialContext` e fecha a conexão quando o contexto acaba (`context.AfterFunc`), o que destrava qualquer leitura ou escrita. Um servidor que não responde não segura o worker, e um lease perdido ou o fim do prazo de desligamento cancelam o envio.
+- **Sem autenticação nem TLS.** O nó fala SMTP sem `AUTH` e sem `STARTTLS`, porque o Mailpit não pede. É o limite conhecido para produção: o servidor de `NODES_SMTP_ADDR` precisa ser um relay que aceite o worker sem credencial, numa rede confiável ([ADR 0011](adr/0011-uncertain-effect-per-node-type.md)).
+- **Fora do nó, por enquanto:** HTML, anexos, templates, vários destinatários, dados do evento no e-mail (chegam com as expressões `{{ }}`) e provedores por API (SES, SendGrid).
+
 ### Adicionar um tipo de nó
 
 Critério de sucesso do projeto: uma pessoa consegue fazer isso só lendo a documentação.
 
 1. Criar um pacote em `internal/modules/nodes/<tipo>`.
 2. Definir a struct de config e a `Spec` (`Type`, `Kind`, `Branches`, `OnUncertain`, `ParseConfig`). O `ParseConfig` valida tudo que dá para validar sem a execução. Um effect escolhe `OnUncertain`: `nodes.Resend` se o destino reconhece a repetição pela chave de idempotência, `nodes.Fail` se repetir duplicaria o efeito. Com `nodes.Fail`, todo erro que pode vir depois de o efeito acontecer volta como `nodes.Permanent(err)`.
-3. Implementar o executor do `Kind`: `Predicate` ou `Executor`. Se tiver efeito colateral, mandar a `Call.IdempotencyKey` ao destino, devolver `nodes.Permanent(err)` para os erros que não adianta repetir, e acrescentar o pacote como exceção na regra `compute-nodes` do `.golangci.yml`.
+3. Implementar o executor do `Kind`: `Predicate` ou `Executor`. Se tiver efeito colateral, mandar a `Call.IdempotencyKey` ao destino (ou derivar dela um identificador estável, como o `Message-ID` do `send_mail`), devolver `nodes.Permanent(err)` para os erros que não adianta repetir, respeitar o `ctx` (cancelamento e prazo), e acrescentar o pacote como exceção na regra `compute-nodes` do `.golangci.yml`, com uma sonda no `scripts/verify-boundaries.sh` que prove que ele continua folha. A exceção libera só os imports; o forbidigo continua valendo, então o relógio chega injetado (`Options.Now`).
 4. Registrar no `main`.
-5. Testes: tabela para o parse da config, testes do executor (com o efeito externo simulado, se houver).
+5. Testes: tabela para o parse da config, testes do executor (com o efeito externo simulado, se houver) e, num nó `Fail`, um teste de que o erro depois do efeito é definitivo.
 
 ## Condições
 
