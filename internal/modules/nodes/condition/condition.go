@@ -39,7 +39,7 @@ type Predicate struct{}
 func (Predicate) Check(config any, run nodes.Run) (bool, error) {
 	e, ok := config.(Expr)
 	if !ok {
-		return false, fmt.Errorf("condition config is %T, want a parsed condition.Expr", config)
+		return false, fmt.Errorf("condition: config is %T, want a parsed condition.Expr", config)
 	}
 	return e.eval(run)
 }
@@ -158,9 +158,9 @@ func prefix(at string) string {
 func located(at, format string, args ...any) error {
 	msg := fmt.Sprintf(format, args...)
 	if at == "" {
-		return errors.New(msg)
+		return errors.New("condition: " + msg)
 	}
-	return fmt.Errorf("%s: %s", at, msg)
+	return fmt.Errorf("condition: %s: %s", at, msg)
 }
 
 func (a all) eval(run nodes.Run) (bool, error) {
@@ -186,7 +186,7 @@ func (s some) eval(run nodes.Run) (bool, error) {
 func (c comparison) eval(run nodes.Run) (bool, error) {
 	got, found, err := run.Lookup(c.path)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("condition: look up %s: %w", c.path, err)
 	}
 
 	switch c.op {
@@ -216,20 +216,20 @@ func contains(p nodes.Path, got, want any) (bool, error) {
 	case string:
 		w, ok := want.(string)
 		if !ok {
-			return false, fmt.Errorf("%s is a string; contains needs a string value, got %T", p, want)
+			return false, fmt.Errorf("condition: %s is a string; contains needs a string value, got %T", p, want)
 		}
 		return strings.Contains(g, w), nil
 	case []any:
 		return slices.ContainsFunc(g, func(v any) bool { return reflect.DeepEqual(v, want) }), nil
 	default:
-		return false, fmt.Errorf("contains needs a string or a list at %s, got %T", p, got)
+		return false, fmt.Errorf("condition: contains needs a string or a list at %s, got %T", p, got)
 	}
 }
 
 func compare(p nodes.Path, op Op, got any, want float64) (bool, error) {
 	n, ok := got.(float64)
 	if !ok {
-		return false, fmt.Errorf("%s compares numbers, but %s is %T", op, p, got)
+		return false, fmt.Errorf("condition: %s compares numbers, but %s is %T", op, p, got)
 	}
 	switch op {
 	case OpGt:
