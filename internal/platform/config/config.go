@@ -13,15 +13,15 @@ import (
 )
 
 type Config struct {
-	DatabaseURL              string        `env:"DATABASE_URL,required,notEmpty"`
-	HTTPAddr                 string        `env:"HTTP_ADDR"                   envDefault:":8080"`
-	LogLevel                 slog.Level    `env:"LOG_LEVEL"                   envDefault:"info"`
-	LogFormat                LogFormat     `env:"LOG_FORMAT"                  envDefault:"json"`
-	DBMaxConnsPerModule      int32         `env:"DB_MAX_CONNS_PER_MODULE"     envDefault:"4"`
-	ShutdownTimeout          time.Duration `env:"SHUTDOWN_TIMEOUT"            envDefault:"25s"`
-	WorkerConcurrency        int           `env:"WORKER_CONCURRENCY"          envDefault:"4"`
-	WorkerBatchSize          int           `env:"WORKER_BATCH_SIZE"           envDefault:"10"`
-	HTTPAllowPrivateNetworks bool          `env:"HTTP_ALLOW_PRIVATE_NETWORKS" envDefault:"false"`
+	DatabaseURL                   string        `env:"DATABASE_URL,required,notEmpty"`
+	HTTPAddr                      string        `env:"HTTP_ADDR"                   envDefault:":8080"`
+	LogLevel                      slog.Level    `env:"LOG_LEVEL"                   envDefault:"info"`
+	LogFormat                     LogFormat     `env:"LOG_FORMAT"                  envDefault:"json"`
+	DBMaxConnsPerModule           int32         `env:"DB_MAX_CONNS_PER_MODULE"     envDefault:"4"`
+	ShutdownTimeout               time.Duration `env:"SHUTDOWN_TIMEOUT"            envDefault:"25s"`
+	WorkerConcurrency             int           `env:"WORKER_CONCURRENCY"          envDefault:"4"`
+	WorkerBatchSize               int           `env:"WORKER_BATCH_SIZE"           envDefault:"10"`
+	NodesHTTPAllowPrivateNetworks bool          `env:"NODES_HTTP_ALLOW_PRIVATE_NETWORKS" envDefault:"false"`
 }
 
 type LogFormat string

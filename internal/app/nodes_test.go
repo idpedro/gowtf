@@ -1,10 +1,14 @@
 package app
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -43,7 +47,7 @@ func TestTheHTTPNodeFollowsThePrivateNetworksSetting(t *testing.T) {
 				w.WriteHeader(http.StatusNoContent)
 			}))
 			t.Cleanup(s.Close)
-			r := nodeRegistry(config.Config{HTTPAllowPrivateNetworks: tt.allow})
+			r := nodeRegistry(config.Config{NodesHTTPAllowPrivateNetworks: tt.allow})
 			spec, _ := r.Spec(httpnode.Type)
 			cfg, err := spec.ParseConfig(json.RawMessage(`{"method":"GET","url":"` + s.URL + `"}`))
 			if err != nil {
@@ -61,6 +65,33 @@ func TestTheHTTPNodeFollowsThePrivateNetworksSetting(t *testing.T) {
 			}
 			if hits.Load() != tt.hits {
 				t.Errorf("the server received %d requests, want %d", hits.Load(), tt.hits)
+			}
+		})
+	}
+}
+
+func TestOnlyTheWorkerWarnsThatPrivateNetworksAreAllowed(t *testing.T) {
+	tests := []struct {
+		role  string
+		allow bool
+		warns int
+	}{
+		{role: "worker", allow: true, warns: 1},
+		{role: "worker", allow: false, warns: 0},
+		{role: "api", allow: true, warns: 0},
+	}
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("%s allow=%v", tt.role, tt.allow), func(t *testing.T) {
+			var logs bytes.Buffer
+			log := slog.New(slog.NewTextHandler(&logs, nil))
+			cfg := config.Config{DatabaseURL: "://unreachable", NodesHTTPAllowPrivateNetworks: tt.allow}
+
+			if err := Run(t.Context(), tt.role, cfg, log); err == nil {
+				t.Fatal("want the run to stop at the database")
+			}
+
+			if got := strings.Count(logs.String(), `level=WARN msg="NODES_HTTP_ALLOW_PRIVATE_NETWORKS`); got != tt.warns {
+				t.Errorf("warnings = %d, want %d; logs:\n%s", got, tt.warns, logs.String())
 			}
 		})
 	}

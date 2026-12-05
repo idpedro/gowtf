@@ -9,6 +9,7 @@ import (
 )
 
 func runWorker(ctx context.Context, cfg config.Config, log *slog.Logger) error {
+	warnUnsafeNodeSettings(ctx, cfg, log)
 	m, err := wire(ctx, cfg, log)
 	if err != nil {
 		return err

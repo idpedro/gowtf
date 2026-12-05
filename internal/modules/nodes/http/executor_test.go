@@ -2,6 +2,8 @@ package http
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -121,6 +123,11 @@ func TestTheResponseBodyIsDecodedOnlyWhenItIsJSON(t *testing.T) {
 		{name: "json that does not decode", contentType: "application/json", body: `{oops`, want: "{oops"},
 		{name: "empty", contentType: "application/json", body: "", want: nil},
 		{name: "text the database cannot store", contentType: "application/octet-stream", body: "a\x00b\xff", want: "a�b�"},
+		{
+			name: "json the database cannot store", contentType: "application/json",
+			body: `{"k\u0000":["v\u0000",{"n\u0000":"\u0000"}],"ok":"a\u0000b"}`,
+			want: map[string]any{"k\uFFFD": []any{"v\uFFFD", map[string]any{"n\uFFFD": "\uFFFD"}}, "ok": "a\uFFFDb"},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -324,11 +331,144 @@ func TestARedirectCannotLeadIntoThePrivateNetwork(t *testing.T) {
 
 	_, err := newExecutor(originOnly).Execute(t.Context(), call(get(t, origin.URL)))
 
-	if !isPermanent(err) || !errors.Is(err, ErrBlockedAddress) {
-		t.Errorf("err = %v, want a permanent ErrBlockedAddress", err)
+	if !isPermanent(err) {
+		t.Errorf("err = %v, want a permanent error", err)
 	}
 	if originHits.Load() != 1 || internalHits.Load() != 0 {
 		t.Errorf("origin hits = %d, internal hits = %d; want the origin called and the redirect refused", originHits.Load(), internalHits.Load())
+	}
+}
+
+func TestARedirectToAnotherOriginIsRefusedBeforeTheHeadersLeave(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		received []string
+	)
+	var otherHost string
+	other := server(t, redirectOnce(&otherHost, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		received = append(received, r.Header.Get("X-Api-Key")+" "+r.Header.Get("Idempotency-Key"))
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})))
+	otherHost = fmt.Sprintf("http://localhost:%d/landing", other.Listener.Addr().(*net.TCPAddr).Port)
+	otherPort, notHTTP := other.URL+"/landing", "file:///etc/passwd"
+	var otherScheme string
+	sameHostAndPort := server(t, redirectOnce(&otherScheme, nil))
+	otherScheme = "https://" + sameHostAndPort.Listener.Addr().String() + "/landing"
+
+	tests := []struct {
+		name   string
+		origin string
+	}{
+		{name: "another host", origin: other.URL},
+		{name: "another port", origin: server(t, redirectOnce(&otherPort, nil)).URL},
+		{name: "another scheme", origin: sameHostAndPort.URL},
+		{name: "a scheme that is not http", origin: server(t, redirectOnce(&notHTTP, nil)).URL},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := config(t, `{"method":"POST","url":"`+tt.origin+`/start","headers":{"X-Api-Key":"SECRET"}}`)
+
+			_, err := newExecutor(nil).Execute(t.Context(), call(c))
+
+			if !isPermanent(err) || !errors.Is(err, ErrRedirectRefused) {
+				t.Errorf("err = %v, want a permanent ErrRedirectRefused", err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(received) != 0 {
+				t.Errorf("the other origin received %q, want nothing", received)
+			}
+		})
+	}
+}
+
+func redirectOnce(location *string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, *location, http.StatusTemporaryRedirect)
+			return
+		}
+		if next != nil {
+			next.ServeHTTP(w, r)
+		}
+	})
+}
+
+func TestARedirectWithinTheOriginIsFollowedWithTheHeaders(t *testing.T) {
+	var apiKey, idempotencyKey string
+	s := server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/old" {
+			http.Redirect(w, r, "/new", http.StatusTemporaryRedirect)
+			return
+		}
+		apiKey, idempotencyKey = r.Header.Get("X-Api-Key"), r.Header.Get("Idempotency-Key")
+		respond(http.StatusOK, "text/plain", "moved")(w, r)
+	}))
+	c := config(t, `{"method":"POST","url":"`+s.URL+`/old","headers":{"X-Api-Key":"k"}}`)
+
+	out, err := newExecutor(nil).Execute(t.Context(), call(c))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if out["body"] != "moved" || apiKey != "k" || idempotencyKey != "run-1:call" {
+		t.Errorf("output = %v, headers = %q %q; want the redirect followed with the headers", out, apiKey, idempotencyKey)
+	}
+}
+
+func TestARedirectLoopIsPermanent(t *testing.T) {
+	var hits atomic.Int32
+	s := server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Redirect(w, r, r.URL.Path, http.StatusFound)
+	}))
+	c := config(t, `{"method":"GET","url":"`+s.URL+`/loop","timeout":"2s"}`)
+
+	_, err := newExecutor(nil).Execute(t.Context(), call(c))
+
+	if !isPermanent(err) || !errors.Is(err, ErrRedirectRefused) {
+		t.Errorf("err = %v, want a permanent ErrRedirectRefused", err)
+	}
+	if n := hits.Load(); n != maxRedirects {
+		t.Errorf("the server received %d requests, want %d", n, maxRedirects)
+	}
+}
+
+func TestAnUntrustedCertificateIsPermanent(t *testing.T) {
+	s := httptest.NewTLSServer(respond(http.StatusOK, "text/plain", "ok"))
+	t.Cleanup(s.Close)
+	port := s.Listener.Addr().(*net.TCPAddr).Port
+	trusting := func(t *testing.T) *Executor {
+		e := newExecutor(nil)
+		roots := x509.NewCertPool()
+		roots.AddCert(s.Certificate())
+		e.client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+		return e
+	}
+
+	tests := []struct {
+		name     string
+		executor func(t *testing.T) *Executor
+		url      string
+	}{
+		{name: "unknown authority", executor: func(*testing.T) *Executor { return newExecutor(nil) }, url: s.URL},
+		{name: "another host name", executor: trusting, url: fmt.Sprintf("https://localhost:%d/", port)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := tt.executor(t).Execute(t.Context(), call(get(t, tt.url)))
+			if !isPermanent(err) {
+				t.Errorf("err = %v, want a permanent error", err)
+			}
+		})
+	}
+}
+
+func TestTheTransportIgnoresTheProxyEnvironment(t *testing.T) {
+	transport, ok := newExecutor(nil).client.Transport.(*http.Transport)
+	if !ok || transport.Proxy != nil {
+		t.Error("the transport uses a proxy; the address checked at dial time would be the proxy's")
 	}
 }
 

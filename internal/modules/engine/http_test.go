@@ -112,6 +112,22 @@ func TestAnHTTPStepCompletesTheRunWithTheResponseAsItsOutput(t *testing.T) {
 	}
 }
 
+func TestAnHTTPResponseWithANULCharacterIsStored(t *testing.T) {
+	_, url := newERP(t, answer{http.StatusOK, `{"note\u0000":"a\u0000b"}`})
+	h := setupHTTP(t, allowLocal)
+	version := h.mustPublishHTTP(t, "ws-a", post(url))
+	h.runWorkers(t)
+
+	r := h.finished(t, "ws-a", h.start(t, "ws-a", version, `{}`))
+
+	if r.State.Status != kernel.RunCompleted {
+		t.Fatalf("run = %+v, want completed", r.State)
+	}
+	if out := r.State.Steps["call"].Output; !sameJSON(t, out, `{"status":200,"body":{"note\ufffd":"a\ufffdb"}}`) {
+		t.Errorf("call output = %s, want the NUL replaced by U+FFFD", out)
+	}
+}
+
 func TestAnHTTPStepRetriesInstabilityWithTheSameIdempotencyKey(t *testing.T) {
 	api, url := newERP(t, answer{http.StatusServiceUnavailable, `{}`}, answer{http.StatusCreated, `{"id":"42"}`})
 	h := setupHTTP(t, allowLocal)
@@ -180,6 +196,7 @@ func TestPublishingRejectsAnInvalidHTTPConfigPointingAtTheField(t *testing.T) {
 		{"unknown method", `{"method":"FETCH","url":"https://erp.example.com"}`, "method"},
 		{"relative url", `{"method":"GET","url":"/orders"}`, "url"},
 		{"timeout above the ceiling", `{"method":"GET","url":"https://erp.example.com","timeout":"1m"}`, "timeout"},
+		{"header that the transport sets", `{"method":"GET","url":"https://erp.example.com","headers":{"Accept-Encoding":"gzip"}}`, "headers.Accept-Encoding"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

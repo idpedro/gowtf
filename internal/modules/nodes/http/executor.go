@@ -3,6 +3,8 @@ package http
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,7 +20,14 @@ import (
 	"github.com/idpedro/gowtf/internal/modules/nodes"
 )
 
-const maxResponseBytes = 1 << 20
+const (
+	maxResponseBytes = 1 << 20
+	maxRedirects     = 10
+)
+
+var ErrRedirectRefused = errors.New("http: redirect refused")
+
+var defaultPorts = map[string]string{"http": "80", "https": "443"}
 
 type Options struct {
 	AllowPrivateNetworks bool
@@ -44,7 +53,25 @@ func newExecutor(control dialControl) *Executor {
 		ForceAttemptHTTP2: true,
 		IdleConnTimeout:   90 * time.Second,
 	}
-	return &Executor{client: &http.Client{Transport: transport}}
+	return &Executor{client: &http.Client{Transport: transport, CheckRedirect: checkRedirect}}
+}
+
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxRedirects {
+		return fmt.Errorf("%w: stopped after %d redirects", ErrRedirectRefused, maxRedirects)
+	}
+	if origin(req.URL) != origin(via[0].URL) {
+		return fmt.Errorf("%w: %s leaves the origin %s", ErrRedirectRefused, redact(req.URL), origin(via[0].URL))
+	}
+	return nil
+}
+
+func origin(u *url.URL) string {
+	port := u.Port()
+	if port == "" {
+		port = defaultPorts[u.Scheme]
+	}
+	return u.Scheme + "://" + net.JoinHostPort(strings.ToLower(u.Hostname()), port)
 }
 
 func (e *Executor) Execute(ctx context.Context, call nodes.Call) (map[string]any, error) {
@@ -64,7 +91,7 @@ func (e *Executor) Execute(ctx context.Context, call nodes.Call) (map[string]any
 	resp, err := e.client.Do(req)
 	if err != nil {
 		err = fmt.Errorf("http: %s: %w", target, withoutURL(err))
-		if errors.Is(err, ErrBlockedAddress) {
+		if retryCannotHelp(err) {
 			return nil, nodes.Permanent(err)
 		}
 		return nil, err
@@ -117,6 +144,18 @@ func withoutURL(err error) error {
 	return err
 }
 
+func retryCannotHelp(err error) bool {
+	var (
+		verification *tls.CertificateVerificationError
+		authority    x509.UnknownAuthorityError
+		hostname     x509.HostnameError
+		invalid      x509.CertificateInvalidError
+	)
+	return errors.Is(err, ErrBlockedAddress) || errors.Is(err, ErrRedirectRefused) ||
+		errors.As(err, &verification) || errors.As(err, &authority) ||
+		errors.As(err, &hostname) || errors.As(err, &invalid)
+}
+
 func statusError(target string, resp *http.Response) error {
 	code := resp.StatusCode
 	if code < 400 {
@@ -136,14 +175,38 @@ func decodeBody(contentType string, body []byte) any {
 	if isJSON(contentType) {
 		var v any
 		if err := json.Unmarshal(body, &v); err == nil {
-			return v
+			return withoutNUL(v)
 		}
 	}
 	return jsonbSafe(string(body))
 }
 
+func withoutNUL(v any) any {
+	switch v := v.(type) {
+	case string:
+		return replaceNUL(v)
+	case []any:
+		for i, item := range v {
+			v[i] = withoutNUL(item)
+		}
+		return v
+	case map[string]any:
+		clean := make(map[string]any, len(v))
+		for k, item := range v {
+			clean[replaceNUL(k)] = withoutNUL(item)
+		}
+		return clean
+	default:
+		return v
+	}
+}
+
 func jsonbSafe(text string) string {
-	return strings.ReplaceAll(strings.ToValidUTF8(text, "\uFFFD"), "\x00", "\uFFFD")
+	return replaceNUL(strings.ToValidUTF8(text, "\uFFFD"))
+}
+
+func replaceNUL(s string) string {
+	return strings.ReplaceAll(s, "\x00", "\uFFFD")
 }
 
 func isJSON(contentType string) bool {
