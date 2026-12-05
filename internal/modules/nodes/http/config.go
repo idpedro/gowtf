@@ -32,6 +32,7 @@ const (
 var Spec = nodes.Spec{
 	Type:        Type,
 	Kind:        nodes.KindEffect,
+	OnUncertain: nodes.Resend,
 	ParseConfig: func(raw json.RawMessage) (any, error) { return Parse(raw) },
 }
 

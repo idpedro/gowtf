@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/idpedro/gowtf/internal/modules/nodes"
 	httpnode "github.com/idpedro/gowtf/internal/modules/nodes/http"
 )
 
@@ -115,5 +116,14 @@ func TestConfigErrorNamesThePackageTheFieldTheReasonAndTheDetail(t *testing.T) {
 		if !strings.HasPrefix(got, tt.prefix) || !strings.Contains(got, string(tt.err.Reason)) || !strings.Contains(got, tt.err.Detail) {
 			t.Errorf("Error() = %q, want it to start with %q and carry the reason and the detail", got, tt.prefix)
 		}
+	}
+}
+
+func TestTheHTTPNodeIsResentWhenItsEffectIsUncertain(t *testing.T) {
+	if httpnode.Spec.OnUncertain != nodes.Resend {
+		t.Fatalf("OnUncertain = %q, want %q", httpnode.Spec.OnUncertain, nodes.Resend)
+	}
+	if err := httpnode.Spec.Validate(); err != nil {
+		t.Fatal(err)
 	}
 }

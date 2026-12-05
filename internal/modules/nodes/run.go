@@ -28,21 +28,21 @@ type Path struct {
 func ParsePath(s string) (Path, error) {
 	segs := strings.Split(s, ".")
 	if slices.Contains(segs, "") {
-		return Path{}, fmt.Errorf("path %q has an empty segment", s)
+		return Path{}, fmt.Errorf("nodes: path %q has an empty segment", s)
 	}
 	switch segs[0] {
 	case "trigger":
 		return Path{raw: s, segs: segs[1:]}, nil
 	case "steps":
 		if len(segs) < 3 || (segs[2] != "status" && segs[2] != "output") {
-			return Path{}, fmt.Errorf("path %q must be steps.<node_id>.status or steps.<node_id>.output[...]", s)
+			return Path{}, fmt.Errorf("nodes: path %q must be steps.<node_id>.status or steps.<node_id>.output[...]", s)
 		}
 		if segs[2] == "status" && len(segs) > 3 {
-			return Path{}, fmt.Errorf("path %q: a step status has no fields", s)
+			return Path{}, fmt.Errorf("nodes: path %q: a step status has no fields", s)
 		}
 		return Path{raw: s, step: segs[1], field: segs[2], segs: segs[3:]}, nil
 	default:
-		return Path{}, fmt.Errorf("path %q must start with trigger or steps", s)
+		return Path{}, fmt.Errorf("nodes: path %q must start with trigger or steps", s)
 	}
 }
 
@@ -70,7 +70,7 @@ func dig(raw json.RawMessage, segs []string) (any, bool, error) {
 	}
 	var cur any
 	if err := json.Unmarshal(raw, &cur); err != nil {
-		return nil, false, fmt.Errorf("decode document: %w", err)
+		return nil, false, fmt.Errorf("nodes: decode document: %w", err)
 	}
 	for _, s := range segs {
 		next, ok := child(cur, s)
