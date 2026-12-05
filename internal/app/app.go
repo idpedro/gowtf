@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -104,7 +105,10 @@ func (m *modules) close() {
 	}
 }
 
-func Run(ctx context.Context, role string, cfg config.Config, log *slog.Logger) error {
+func Run(ctx context.Context, role string, args []string, cfg config.Config, log *slog.Logger, out io.Writer) error {
+	if role != "redrive" && len(args) > 0 {
+		return fmt.Errorf("%w: %s takes no arguments", ErrUsage, role)
+	}
 	switch role {
 	case "api":
 		return runAPI(ctx, cfg, log)
@@ -112,9 +116,14 @@ func Run(ctx context.Context, role string, cfg config.Config, log *slog.Logger) 
 		return runWorker(ctx, cfg, log)
 	case "migrate":
 		return runMigrate(ctx, cfg, log)
+	case "redrive":
+		return runRedrive(ctx, cfg, log, args, out)
 	default:
 		return fmt.Errorf("%w: %q", ErrUnknownRole, role)
 	}
 }
 
-var ErrUnknownRole = errors.New("unknown role")
+var (
+	ErrUnknownRole = errors.New("unknown role")
+	ErrUsage       = errors.New("usage")
+)

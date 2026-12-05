@@ -24,12 +24,13 @@ type attemptRow struct {
 	outcome string
 	err     string
 	open    bool
+	redrive int
 }
 
 func (h harness) attempts(t *testing.T, runID string) []attemptRow {
 	t.Helper()
 	rows, err := h.db.Query(t.Context(), `
-		SELECT attempt, lease_token, coalesce(outcome, ''), coalesce(error, ''), finished_at IS NULL
+		SELECT attempt, lease_token, coalesce(outcome, ''), coalesce(error, ''), finished_at IS NULL, redrive
 		FROM step_attempts WHERE run_id = $1 AND node_id = 'notify' ORDER BY lease_token`, runID)
 	if err != nil {
 		t.Fatal(err)
@@ -38,7 +39,7 @@ func (h harness) attempts(t *testing.T, runID string) []attemptRow {
 	var out []attemptRow
 	for rows.Next() {
 		var a attemptRow
-		if err := rows.Scan(&a.attempt, &a.token, &a.outcome, &a.err, &a.open); err != nil {
+		if err := rows.Scan(&a.attempt, &a.token, &a.outcome, &a.err, &a.open, &a.redrive); err != nil {
 			t.Fatal(err)
 		}
 		out = append(out, a)
@@ -152,8 +153,8 @@ func TestAWorkerThatDiesMidStepFailsAnEffectThatMustNotRunTwice(t *testing.T) {
 	if got := h.attempts(t, id); len(got) != 1 || got[0].outcome != "uncertain" {
 		t.Errorf("attempts = %+v, want only the dead worker's attempt, uncertain", got)
 	}
-	if j := h.notifyJob(t, id); j.status != "done" {
-		t.Errorf("notify job = %+v, want done", j)
+	if j := h.notifyJob(t, id); j.status != "dead" || j.lastError == nil || *j.lastError != worker.UncertainEffect {
+		t.Errorf("notify job = %+v, want dead with the uncertain effect, waiting for a person", j)
 	}
 	time.Sleep(50 * time.Millisecond)
 	fx.noMoreCalls(t)

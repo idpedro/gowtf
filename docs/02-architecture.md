@@ -57,6 +57,7 @@ Observações:
 gowtf api       # HTTP: ingestão, autoria, history, autocomplete
 gowtf worker    # pool de workers da engine
 gowtf migrate   # migrations
+gowtf redrive   # comando de operação: reabre uma execução que falhou (--workspace <id> <run-id>)
 ```
 
 Os workers escalam separadamente da API, sem dividir o código em serviços.
@@ -64,7 +65,7 @@ Os workers escalam separadamente da API, sem dividir o código em serviços.
 ## Layout em Go
 
 ```
-cmd/gowtf/                    # main: escolhe o papel (api | worker | migrate)
+cmd/gowtf/                    # main: escolhe o papel (api | worker | migrate) ou o comando (redrive)
 internal/
   app/                        # composition root: abre um pool por módulo e liga as facades
   modules/

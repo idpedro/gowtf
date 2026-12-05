@@ -61,8 +61,8 @@ func (q *Queries) FinishAttempt(ctx context.Context, arg FinishAttemptParams) er
 }
 
 const startAttempt = `-- name: StartAttempt :execrows
-INSERT INTO step_attempts (workspace_id, run_id, node_id, attempt, lease_token, started_at)
-SELECT j.workspace_id, j.run_id, j.node_id, j.attempt, j.lease_token, $1::timestamptz
+INSERT INTO step_attempts (workspace_id, run_id, node_id, attempt, lease_token, redrive, started_at)
+SELECT j.workspace_id, j.run_id, j.node_id, j.attempt, j.lease_token, j.redrive, $1::timestamptz
 FROM jobs j
 WHERE j.id = $2 AND j.workspace_id = $3 AND j.lease_token = $4
   AND j.status = 'running' AND j.node_id IS NOT NULL
@@ -95,6 +95,7 @@ SELECT j.id,
        count(*) FILTER (WHERE a.outcome = 'uncertain')::integer AS uncertain
 FROM jobs j
 JOIN step_attempts a ON a.workspace_id = j.workspace_id AND a.run_id = j.run_id AND a.node_id = j.node_id
+                     AND a.redrive = j.redrive
 WHERE (j.id, j.workspace_id) IN (SELECT unnest($1::uuid[]), unnest($2::text[]))
 GROUP BY j.id
 `

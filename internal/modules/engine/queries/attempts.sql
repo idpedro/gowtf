@@ -1,6 +1,6 @@
 -- name: StartAttempt :execrows
-INSERT INTO step_attempts (workspace_id, run_id, node_id, attempt, lease_token, started_at)
-SELECT j.workspace_id, j.run_id, j.node_id, j.attempt, j.lease_token, sqlc.arg(started_at)::timestamptz
+INSERT INTO step_attempts (workspace_id, run_id, node_id, attempt, lease_token, redrive, started_at)
+SELECT j.workspace_id, j.run_id, j.node_id, j.attempt, j.lease_token, j.redrive, sqlc.arg(started_at)::timestamptz
 FROM jobs j
 WHERE j.id = sqlc.arg(id) AND j.workspace_id = sqlc.arg(workspace_id) AND j.lease_token = sqlc.arg(lease_token)
   AND j.status = 'running' AND j.node_id IS NOT NULL
@@ -26,5 +26,6 @@ SELECT j.id,
        count(*) FILTER (WHERE a.outcome = 'uncertain')::integer AS uncertain
 FROM jobs j
 JOIN step_attempts a ON a.workspace_id = j.workspace_id AND a.run_id = j.run_id AND a.node_id = j.node_id
+                     AND a.redrive = j.redrive
 WHERE (j.id, j.workspace_id) IN (SELECT unnest(sqlc.arg(job_ids)::uuid[]), unnest(sqlc.arg(workspace_ids)::text[]))
 GROUP BY j.id;

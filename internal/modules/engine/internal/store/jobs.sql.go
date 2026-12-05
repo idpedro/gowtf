@@ -51,7 +51,7 @@ SET status       = 'running',
     lease_token  = j.lease_token + 1
 FROM next
 WHERE j.id = next.id
-RETURNING j.id, j.workspace_id, j.run_id, j.node_id, j.lease_token, j.attempt, j.released
+RETURNING j.id, j.workspace_id, j.run_id, j.node_id, j.lease_token, j.attempt, j.released, j.redrive, j.redrive_token
 `
 
 type ClaimJobsParams struct {
@@ -60,13 +60,15 @@ type ClaimJobsParams struct {
 }
 
 type ClaimJobsRow struct {
-	ID          string
-	WorkspaceID string
-	RunID       string
-	NodeID      *string
-	LeaseToken  int64
-	Attempt     int32
-	Released    int32
+	ID           string
+	WorkspaceID  string
+	RunID        string
+	NodeID       *string
+	LeaseToken   int64
+	Attempt      int32
+	Released     int32
+	Redrive      int32
+	RedriveToken int64
 }
 
 func (q *Queries) ClaimJobs(ctx context.Context, arg ClaimJobsParams) ([]ClaimJobsRow, error) {
@@ -86,6 +88,8 @@ func (q *Queries) ClaimJobs(ctx context.Context, arg ClaimJobsParams) ([]ClaimJo
 			&i.LeaseToken,
 			&i.Attempt,
 			&i.Released,
+			&i.Redrive,
+			&i.RedriveToken,
 		); err != nil {
 			return nil, err
 		}
@@ -153,6 +157,54 @@ type FinishJobParams struct {
 
 func (q *Queries) FinishJob(ctx context.Context, arg FinishJobParams) (int64, error) {
 	result, err := q.db.Exec(ctx, finishJob, arg.ID, arg.WorkspaceID, arg.LeaseToken)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const getDeadJob = `-- name: GetDeadJob :one
+SELECT id, node_id
+FROM jobs
+WHERE workspace_id = $1 AND run_id = $2 AND status = 'dead'
+`
+
+type GetDeadJobParams struct {
+	WorkspaceID string
+	RunID       string
+}
+
+type GetDeadJobRow struct {
+	ID     string
+	NodeID *string
+}
+
+func (q *Queries) GetDeadJob(ctx context.Context, arg GetDeadJobParams) (GetDeadJobRow, error) {
+	row := q.db.QueryRow(ctx, getDeadJob, arg.WorkspaceID, arg.RunID)
+	var i GetDeadJobRow
+	err := row.Scan(&i.ID, &i.NodeID)
+	return i, err
+}
+
+const redriveJob = `-- name: RedriveJob :execrows
+UPDATE jobs
+SET status        = 'pending',
+    run_at        = now(),
+    locked_until  = NULL,
+    attempt       = 1,
+    released      = 0,
+    redrive       = redrive + 1,
+    redrive_token = lease_token
+WHERE id = $1 AND workspace_id = $2 AND status = 'dead'
+`
+
+type RedriveJobParams struct {
+	ID          string
+	WorkspaceID string
+}
+
+func (q *Queries) RedriveJob(ctx context.Context, arg RedriveJobParams) (int64, error) {
+	result, err := q.db.Exec(ctx, redriveJob, arg.ID, arg.WorkspaceID)
 	if err != nil {
 		return 0, err
 	}

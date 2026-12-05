@@ -59,14 +59,15 @@ func (q *Queries) InsertRun(ctx context.Context, arg InsertRunParams) (string, e
 }
 
 const insertStep = `-- name: InsertStep :exec
-INSERT INTO step_executions (workspace_id, run_id, node_id, status, branch, output, error, started_at, finished_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+INSERT INTO step_executions (workspace_id, run_id, node_id, redrive, status, branch, output, error, started_at, finished_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 `
 
 type InsertStepParams struct {
 	WorkspaceID string
 	RunID       string
 	NodeID      string
+	Redrive     int32
 	Status      string
 	Branch      *string
 	Output      []byte
@@ -80,6 +81,7 @@ func (q *Queries) InsertStep(ctx context.Context, arg InsertStepParams) error {
 		arg.WorkspaceID,
 		arg.RunID,
 		arg.NodeID,
+		arg.Redrive,
 		arg.Status,
 		arg.Branch,
 		arg.Output,
@@ -91,9 +93,10 @@ func (q *Queries) InsertStep(ctx context.Context, arg InsertStepParams) error {
 }
 
 const listSteps = `-- name: ListSteps :many
-SELECT node_id, status, branch, output, error, started_at, finished_at
+SELECT DISTINCT ON (node_id) node_id, status, branch, output, error, started_at, finished_at
 FROM step_executions
 WHERE workspace_id = $1 AND run_id = $2
+ORDER BY node_id, redrive DESC
 `
 
 type ListStepsParams struct {
@@ -137,6 +140,36 @@ func (q *Queries) ListSteps(ctx context.Context, arg ListStepsParams) ([]ListSte
 		return nil, err
 	}
 	return items, nil
+}
+
+const reopenRun = `-- name: ReopenRun :execrows
+UPDATE runs
+SET status = $1, current_node = $2, failure = $3, finished_at = $4
+WHERE workspace_id = $5 AND id = $6 AND status = 'failed'
+`
+
+type ReopenRunParams struct {
+	Status      string
+	CurrentNode *string
+	Failure     *string
+	FinishedAt  *time.Time
+	WorkspaceID string
+	ID          string
+}
+
+func (q *Queries) ReopenRun(ctx context.Context, arg ReopenRunParams) (int64, error) {
+	result, err := q.db.Exec(ctx, reopenRun,
+		arg.Status,
+		arg.CurrentNode,
+		arg.Failure,
+		arg.FinishedAt,
+		arg.WorkspaceID,
+		arg.ID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const updateRun = `-- name: UpdateRun :execrows

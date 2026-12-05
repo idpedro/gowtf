@@ -97,6 +97,33 @@ func (s *Store) Load(ctx context.Context, workspaceID, runID string) (Run, error
 	return s.repo.get(ctx, s.db, workspaceID, runID)
 }
 
+func (s *Store) Redrive(ctx context.Context, workspaceID, runID string) (string, error) {
+	var nodeID string
+	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		r, err := s.repo.get(ctx, tx, workspaceID, runID)
+		if err != nil {
+			return err
+		}
+		dead, err := s.repo.deadJob(ctx, tx, workspaceID, runID)
+		if err != nil {
+			return err
+		}
+		reopened, err := r.State.Reopen(dead.NodeID)
+		if err != nil {
+			return err
+		}
+		if err := s.repo.reopen(ctx, tx, workspaceID, reopened); err != nil {
+			return err
+		}
+		nodeID = dead.NodeID
+		return s.repo.redrive(ctx, tx, dead)
+	})
+	if err != nil {
+		return "", err
+	}
+	return nodeID, nil
+}
+
 func (s *Store) Retry(ctx context.Context, job Job, delay time.Duration, lastError string, failedAt time.Time) error {
 	return pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{}, func(tx pgx.Tx) error {
 		if err := s.repo.retry(ctx, tx, job, delay, lastError); err != nil {
@@ -163,7 +190,11 @@ func (s *Store) commit(ctx context.Context, job Job, settle func(pgx.Tx) error, 
 			if _, seen := before.Steps[id]; seen {
 				continue
 			}
-			if err := s.repo.insertStep(ctx, tx, job.WorkspaceID, job.RunID, after.Steps[id]); err != nil {
+			redrive := 0
+			if id == job.NodeID {
+				redrive = job.Redrive
+			}
+			if err := s.repo.insertStep(ctx, tx, job.WorkspaceID, job.RunID, redrive, after.Steps[id]); err != nil {
 				return err
 			}
 		}
