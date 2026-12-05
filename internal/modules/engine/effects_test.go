@@ -22,20 +22,21 @@ type notifyConfig struct {
 	To string `json:"to"`
 }
 
-var notifySpec = nodes.Spec{
-	Type: "notify",
-	Kind: nodes.KindEffect,
-	ParseConfig: func(raw json.RawMessage) (any, error) {
-		var c notifyConfig
-		if err := json.Unmarshal(raw, &c); err != nil {
-			return nil, err
-		}
-		if c.To == "" {
-			return nil, errors.New("to is required")
-		}
-		return c, nil
-	},
+func parseNotify(raw json.RawMessage) (any, error) {
+	var c notifyConfig
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return nil, err
+	}
+	if c.To == "" {
+		return nil, errors.New("to is required")
+	}
+	return c, nil
 }
+
+var (
+	notifySpec     = nodes.Spec{Type: "notify", Kind: nodes.KindEffect, OnUncertain: nodes.Resend, ParseConfig: parseNotify}
+	notifyOnceSpec = nodes.Spec{Type: "notify_once", Kind: nodes.KindEffect, OnUncertain: nodes.Fail, ParseConfig: parseNotify}
+)
 
 type call struct {
 	to      string
@@ -132,10 +133,15 @@ func containsAll(s string, parts []string) bool {
 
 func (h harness) publishNotify(t *testing.T, workspaceID, to string) string {
 	t.Helper()
+	return h.publishEffect(t, workspaceID, notifySpec.Type, to)
+}
+
+func (h harness) publishEffect(t *testing.T, workspaceID, nodeType, to string) string {
+	t.Helper()
 	v, err := h.workflows.Publish(t.Context(), workspaceID, workflows.Definition{
 		Nodes: []workflows.Node{
 			{ID: "paid", Type: "trigger", Config: json.RawMessage(`{"event":"com.acme.order.paid"}`)},
-			{ID: "notify", Type: "notify", Config: json.RawMessage(`{"to":"` + to + `"}`)},
+			{ID: "notify", Type: nodeType, Config: json.RawMessage(`{"to":"` + to + `"}`)},
 			{ID: "done", Type: "end"},
 		},
 		Edges: []workflows.Edge{{From: "paid", To: "notify"}, {From: "notify", To: "done"}},

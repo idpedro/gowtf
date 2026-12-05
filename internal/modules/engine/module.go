@@ -71,13 +71,18 @@ type WorkerOptions struct {
 	Concurrency int
 	BatchSize   int
 	Grace       time.Duration
+	CrashLimit  int
 }
 
 func (m *Module) RunWorkers(ctx context.Context, o WorkerOptions) error {
 	opts := m.workerOpts
 	opts.Concurrency, opts.BatchSize, opts.Grace = o.Concurrency, o.BatchSize, o.Grace
+	if o.CrashLimit > 0 {
+		opts.CrashLimit = o.CrashLimit
+	}
 	m.log.InfoContext(ctx, "workers started",
-		slog.Int("concurrency", o.Concurrency), slog.Int("batch_size", o.BatchSize), slog.Duration("grace", o.Grace))
+		slog.Int("concurrency", o.Concurrency), slog.Int("batch_size", o.BatchSize), slog.Duration("grace", o.Grace),
+		slog.Int("crash_limit", opts.CrashLimit))
 	return worker.New(m.runs, m.versions, m.nodes, m.log, opts).Run(ctx)
 }
 

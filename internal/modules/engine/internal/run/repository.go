@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -14,7 +15,10 @@ import (
 	"github.com/idpedro/gowtf/internal/modules/engine/internal/store"
 )
 
-const invalidTextRepresentation = "22P02"
+const (
+	invalidTextRepresentation = "22P02"
+	dataExceptionClass        = "22"
+)
 
 type repository struct{}
 
@@ -115,7 +119,7 @@ func (repository) insertStep(ctx context.Context, db store.DBTX, workspaceID, ru
 		FinishedAt:  s.Finished,
 	})
 	if err != nil {
-		return fmt.Errorf("insert step %s: %w", s.NodeID, err)
+		return fmt.Errorf("insert step %s: %w", s.NodeID, rejected(err))
 	}
 	return nil
 }
@@ -135,13 +139,21 @@ func (repository) claim(ctx context.Context, db store.DBTX, limit int, lease tim
 	}
 	jobs := make([]Job, len(rows))
 	for i, r := range rows {
-		jobs[i] = Job{ID: r.ID, WorkspaceID: r.WorkspaceID, RunID: r.RunID, NodeID: deref(r.NodeID), LeaseToken: r.LeaseToken, Attempt: int(r.Attempt)}
+		jobs[i] = Job{
+			ID:          r.ID,
+			WorkspaceID: r.WorkspaceID,
+			RunID:       r.RunID,
+			NodeID:      deref(r.NodeID),
+			LeaseToken:  r.LeaseToken,
+			Attempt:     int(r.Attempt),
+			Released:    int(r.Released),
+		}
 	}
 	return jobs, nil
 }
 
 func (repository) finish(ctx context.Context, db store.DBTX, j Job) error {
-	n, err := store.New(db).FinishJob(ctx, store.FinishJobParams{ID: j.ID, LeaseToken: j.LeaseToken})
+	n, err := store.New(db).FinishJob(ctx, store.FinishJobParams{ID: j.ID, WorkspaceID: j.WorkspaceID, LeaseToken: j.LeaseToken})
 	if err != nil {
 		return fmt.Errorf("finish job %s: %w", j.ID, err)
 	}
@@ -152,9 +164,15 @@ func (repository) finish(ctx context.Context, db store.DBTX, j Job) error {
 }
 
 func (repository) retry(ctx context.Context, db store.DBTX, j Job, delay time.Duration, lastError string) error {
-	n, err := store.New(db).RetryJob(ctx, store.RetryJobParams{ID: j.ID, LeaseToken: j.LeaseToken, DelayMs: delay.Milliseconds(), LastError: lastError})
+	n, err := store.New(db).RetryJob(ctx, store.RetryJobParams{
+		ID:          j.ID,
+		WorkspaceID: j.WorkspaceID,
+		LeaseToken:  j.LeaseToken,
+		DelayMs:     delay.Milliseconds(),
+		LastError:   lastError,
+	})
 	if err != nil {
-		return fmt.Errorf("retry job %s: %w", j.ID, err)
+		return fmt.Errorf("retry job %s: %w", j.ID, rejected(err))
 	}
 	if n == 0 {
 		return ErrLeaseLost
@@ -163,9 +181,9 @@ func (repository) retry(ctx context.Context, db store.DBTX, j Job, delay time.Du
 }
 
 func (repository) bury(ctx context.Context, db store.DBTX, j Job, lastError string) error {
-	n, err := store.New(db).BuryJob(ctx, store.BuryJobParams{ID: j.ID, LeaseToken: j.LeaseToken, LastError: lastError})
+	n, err := store.New(db).BuryJob(ctx, store.BuryJobParams{ID: j.ID, WorkspaceID: j.WorkspaceID, LeaseToken: j.LeaseToken, LastError: lastError})
 	if err != nil {
-		return fmt.Errorf("move job %s to the dead letter: %w", j.ID, err)
+		return fmt.Errorf("move job %s to the dead letter: %w", j.ID, rejected(err))
 	}
 	if n == 0 {
 		return ErrLeaseLost
@@ -173,20 +191,105 @@ func (repository) bury(ctx context.Context, db store.DBTX, j Job, lastError stri
 	return nil
 }
 
+func (repository) closeUncertainAttempts(ctx context.Context, db store.DBTX, jobs []Job, now time.Time) error {
+	ids, workspaces := jobKeys(jobs)
+	err := store.New(db).CloseUncertainAttempts(ctx, store.CloseUncertainAttemptsParams{Now: now, JobIds: ids, WorkspaceIds: workspaces})
+	if err != nil {
+		return fmt.Errorf("close uncertain attempts: %w", err)
+	}
+	return nil
+}
+
+type attemptSummary struct {
+	finished  int
+	uncertain bool
+}
+
+func (repository) summarizeAttempts(ctx context.Context, db store.DBTX, jobs []Job) (map[string]attemptSummary, error) {
+	ids, workspaces := jobKeys(jobs)
+	rows, err := store.New(db).SummarizeAttempts(ctx, store.SummarizeAttemptsParams{JobIds: ids, WorkspaceIds: workspaces})
+	if err != nil {
+		return nil, fmt.Errorf("summarize attempts: %w", err)
+	}
+	byJob := make(map[string]attemptSummary, len(rows))
+	for _, r := range rows {
+		byJob[r.ID] = attemptSummary{finished: int(r.Finished), uncertain: r.Uncertain > 0}
+	}
+	return byJob, nil
+}
+
+func jobKeys(jobs []Job) (ids, workspaces []string) {
+	ids, workspaces = make([]string, len(jobs)), make([]string, len(jobs))
+	for i, j := range jobs {
+		ids[i], workspaces[i] = j.ID, j.WorkspaceID
+	}
+	return ids, workspaces
+}
+
+func (repository) startAttempt(ctx context.Context, db store.DBTX, j Job, started time.Time) error {
+	n, err := store.New(db).StartAttempt(ctx, store.StartAttemptParams{
+		ID:          j.ID,
+		WorkspaceID: j.WorkspaceID,
+		LeaseToken:  j.LeaseToken,
+		StartedAt:   started,
+	})
+	if err != nil {
+		return fmt.Errorf("start attempt of job %s: %w", j.ID, err)
+	}
+	if n == 0 {
+		return ErrLeaseLost
+	}
+	return nil
+}
+
+func (repository) finishAttempt(ctx context.Context, db store.DBTX, j Job, o outcome, reason string, finished time.Time) error {
+	err := store.New(db).FinishAttempt(ctx, store.FinishAttemptParams{
+		Outcome:     string(o),
+		Error:       ref(reason),
+		FinishedAt:  finished,
+		WorkspaceID: j.WorkspaceID,
+		RunID:       j.RunID,
+		NodeID:      j.NodeID,
+		LeaseToken:  j.LeaseToken,
+	})
+	if err != nil {
+		return fmt.Errorf("finish attempt of job %s: %w", j.ID, rejected(err))
+	}
+	return nil
+}
+
 func (repository) extendLease(ctx context.Context, db store.DBTX, j Job, lease time.Duration) (bool, error) {
-	n, err := store.New(db).ExtendLease(ctx, store.ExtendLeaseParams{ID: j.ID, LeaseToken: j.LeaseToken, LeaseMs: lease.Milliseconds()})
+	n, err := store.New(db).ExtendLease(ctx, store.ExtendLeaseParams{
+		ID:          j.ID,
+		WorkspaceID: j.WorkspaceID,
+		LeaseToken:  j.LeaseToken,
+		LeaseMs:     lease.Milliseconds(),
+	})
 	if err != nil {
 		return false, fmt.Errorf("extend lease of job %s: %w", j.ID, err)
 	}
 	return n == 1, nil
 }
 
-func (repository) release(ctx context.Context, db store.DBTX, j Job) (bool, error) {
-	n, err := store.New(db).ReleaseJob(ctx, store.ReleaseJobParams{ID: j.ID, LeaseToken: j.LeaseToken})
+func (repository) release(ctx context.Context, db store.DBTX, j Job, delay time.Duration) (bool, error) {
+	n, err := store.New(db).ReleaseJob(ctx, store.ReleaseJobParams{
+		ID:          j.ID,
+		WorkspaceID: j.WorkspaceID,
+		LeaseToken:  j.LeaseToken,
+		DelayMs:     delay.Milliseconds(),
+	})
 	if err != nil {
 		return false, fmt.Errorf("release job %s: %w", j.ID, err)
 	}
 	return n == 1, nil
+}
+
+func rejected(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && strings.HasPrefix(pgErr.Code, dataExceptionClass) {
+		return &RejectedError{Err: pgErr}
+	}
+	return err
 }
 
 func ref(s string) *string {

@@ -22,7 +22,7 @@ func TestRegisterOneOfEachKind(t *testing.T) {
 	r := nodes.NewRegistry()
 	r.RegisterTrigger(spec("start", nodes.KindTrigger))
 	r.RegisterCompute(spec("check", nodes.KindCompute, "true", "false"), predicate{})
-	r.RegisterEffect(spec("call", nodes.KindEffect), executor{})
+	r.RegisterEffect(effect("call", nodes.Resend), executor{})
 	r.RegisterEnd(spec("stop", nodes.KindEnd))
 
 	for _, typ := range []string{"start", "check", "call", "stop"} {
@@ -80,13 +80,15 @@ func TestRegisterPanicsAndLeavesTheRegistryUntouched(t *testing.T) {
 		},
 		{
 			name:     "effect without an executor",
-			register: func(r *nodes.Registry) { r.RegisterEffect(spec("x", nodes.KindEffect), nil) },
+			register: func(r *nodes.Registry) { r.RegisterEffect(effect("x", nodes.Resend), nil) },
 			check:    registerReason(nodes.RegisterReasonNoExecutor),
 		},
 		{
-			name:     "effect whose spec is not valid",
-			register: func(r *nodes.Registry) { r.RegisterEffect(spec("x", nodes.KindEffect, "ok"), executor{}) },
-			check:    specReason(nodes.SpecReasonBranchesOnlyCompute),
+			name: "effect whose spec is not valid",
+			register: func(r *nodes.Registry) {
+				r.RegisterEffect(withRule(spec("x", nodes.KindEffect, "ok"), nodes.Resend), executor{})
+			},
+			check: specReason(nodes.SpecReasonBranchesOnlyCompute),
 		},
 	}
 
@@ -110,6 +112,21 @@ func TestRegisterPanicsAndLeavesTheRegistryUntouched(t *testing.T) {
 			tt.register(r)
 		})
 	}
+}
+
+func TestAnEffectWithoutAnUncertainRuleStopsTheStartupNamingItsType(t *testing.T) {
+	r := nodes.NewRegistry()
+
+	defer func() {
+		var se *nodes.SpecError
+		if err, _ := recover().(error); !errors.As(err, &se) || se.Reason != nodes.SpecReasonNoUncertainRule || se.Type != "send_mail" {
+			t.Errorf("panic = %v, want a SpecError for send_mail without an uncertain rule", err)
+		}
+		if _, ok := r.Spec("send_mail"); ok {
+			t.Error("the effect without a rule was registered")
+		}
+	}()
+	r.RegisterEffect(spec("send_mail", nodes.KindEffect), executor{})
 }
 
 func specReason(want nodes.SpecReason) func(error) bool {
