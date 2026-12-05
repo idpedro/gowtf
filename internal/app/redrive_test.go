@@ -72,14 +72,36 @@ func TestRedriveNeedsAWorkspaceAndOneRunID(t *testing.T) {
 		{"no workspace", []string{"run-1"}},
 		{"empty workspace", []string{"--workspace", "", "run-1"}},
 		{"no run id", []string{"--workspace", "acme"}},
+		{"no workspace after the run id", []string{"run-1", "--workspace"}},
 		{"two run ids", []string{"--workspace", "acme", "run-1", "run-2"}},
+		{"two run ids around the flag", []string{"run-1", "--workspace", "acme", "run-2"}},
+		{"two run ids before the flag", []string{"run-1", "run-2", "--workspace", "acme"}},
 		{"unknown flag", []string{"--workspace", "acme", "--all", "run-1"}},
-		{"run id before the flag", []string{"run-1", "--workspace", "acme"}},
+		{"unknown flag after the run id", []string{"run-1", "--workspace", "acme", "--all"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			if _, err := parseRedrive(tt.args); !errors.Is(err, ErrUsage) {
 				t.Errorf("parse %q: err = %v, want ErrUsage", tt.args, err)
+			}
+		})
+	}
+}
+
+func TestRedriveTakesTheWorkspaceBeforeOrAfterTheRunID(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{"flag first", []string{"--workspace", "acme", "run-1"}},
+		{"run id first", []string{"run-1", "--workspace", "acme"}},
+		{"run id first with =", []string{"run-1", "--workspace=acme"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a, err := parseRedrive(tt.args)
+			if err != nil || a != (redriveArgs{workspaceID: "acme", runID: "run-1"}) {
+				t.Errorf("parse %q = %+v, %v; want run-1 in acme", tt.args, a, err)
 			}
 		})
 	}

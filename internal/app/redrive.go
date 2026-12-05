@@ -26,13 +26,21 @@ func parseRedrive(args []string) (redriveArgs, error) {
 	fs := flag.NewFlagSet("redrive", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	workspace := fs.String("workspace", "", "workspace of the run")
-	if err := fs.Parse(args); err != nil {
-		return redriveArgs{}, fmt.Errorf("%w: redrive: %w", ErrUsage, err)
+	var runIDs []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return redriveArgs{}, fmt.Errorf("%w: redrive: %w", ErrUsage, err)
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		runIDs = append(runIDs, fs.Arg(0))
+		args = fs.Args()[1:]
 	}
-	if *workspace == "" || fs.NArg() != 1 {
+	if *workspace == "" || len(runIDs) != 1 {
 		return redriveArgs{}, fmt.Errorf("%w: redrive needs --workspace and one run id", ErrUsage)
 	}
-	return redriveArgs{workspaceID: *workspace, runID: fs.Arg(0)}, nil
+	return redriveArgs{workspaceID: *workspace, runID: runIDs[0]}, nil
 }
 
 func runRedrive(ctx context.Context, cfg config.Config, log *slog.Logger, a redriveArgs, out io.Writer) error {

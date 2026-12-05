@@ -481,6 +481,8 @@ O serviço de e-mail fica fora do ar por duas horas, e trezentas execuções de 
 gowtf redrive --workspace acme <run-id>
 ```
 
+O `--workspace` pode vir antes ou depois do `<run-id>`. O pacote `flag` para no primeiro argumento posicional, então o comando separa o id e continua lendo flags no resto. Falta de `--workspace`, falta de id ou mais de um id é erro de uso (código 2).
+
 O comando só precisa do banco: abre o pool do `engine`, sem worker, e chama `Operator.Redrive(ctx, workspaceID, runID)`, que devolve o nó reaberto. O `engine.Operator` é a superfície das operações de operador, construída só com o pool e o logger (`engine.NewOperator`); ele não tem `RunWorkers`, então o CLI não consegue montar um runtime pela metade ([Módulos](conventions/modules.md#operações-de-operador)). A tela do admin, quando chegar, chama a mesma função.
 
 ### O que reabre
