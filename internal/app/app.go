@@ -111,47 +111,75 @@ var (
 )
 
 type Command struct {
-	Role    string
+	name    string
+	role    role
 	redrive redriveArgs
+}
+
+type role struct {
+	parse            func(c *Command, args []string) error
+	run              func(ctx context.Context, c Command, cfg config.Config, log *slog.Logger, out io.Writer) error
+	runsUntilStopped bool
+}
+
+var roles = map[string]role{
+	"api": {
+		run: func(ctx context.Context, _ Command, cfg config.Config, log *slog.Logger, _ io.Writer) error {
+			return runAPI(ctx, cfg, log)
+		},
+		runsUntilStopped: true,
+	},
+	"worker": {
+		run: func(ctx context.Context, _ Command, cfg config.Config, log *slog.Logger, _ io.Writer) error {
+			return runWorker(ctx, cfg, log)
+		},
+		runsUntilStopped: true,
+	},
+	"migrate": {
+		run: func(ctx context.Context, _ Command, cfg config.Config, log *slog.Logger, _ io.Writer) error {
+			return runMigrate(ctx, cfg, log)
+		},
+	},
+	"redrive": {
+		parse: func(c *Command, args []string) (err error) {
+			c.redrive, err = parseRedrive(args)
+			return err
+		},
+		run: func(ctx context.Context, c Command, cfg config.Config, log *slog.Logger, out io.Writer) error {
+			return runRedrive(ctx, cfg, log, c.redrive, out)
+		},
+	},
 }
 
 func Parse(args []string) (Command, error) {
 	if len(args) == 0 {
 		return Command{}, fmt.Errorf("%w: no role", ErrUsage)
 	}
-	c := Command{Role: args[0]}
-	switch c.Role {
-	case "api", "worker", "migrate":
-		if len(args) > 1 {
-			return Command{}, fmt.Errorf("%w: %s takes no arguments", ErrUsage, c.Role)
-		}
-	case "redrive":
-		a, err := parseRedrive(args[1:])
-		if err != nil {
+	name, rest := args[0], args[1:]
+	r, ok := roles[name]
+	if !ok {
+		return Command{}, fmt.Errorf("%w: %q", ErrUnknownRole, name)
+	}
+	c := Command{name: name, role: r}
+	switch {
+	case r.parse != nil:
+		if err := r.parse(&c, rest); err != nil {
 			return Command{}, err
 		}
-		c.redrive = a
-	default:
-		return Command{}, fmt.Errorf("%w: %q", ErrUnknownRole, c.Role)
+	case len(rest) > 0:
+		return Command{}, fmt.Errorf("%w: %s takes no arguments", ErrUsage, name)
 	}
 	return c, nil
 }
 
+func (c Command) Role() string {
+	return c.name
+}
+
 func (c Command) RunsUntilStopped() bool {
-	return c.Role == "api" || c.Role == "worker"
+	return c.role.runsUntilStopped
 }
 
 func Run(ctx context.Context, c Command, cfg config.Config, log *slog.Logger, out io.Writer) error {
-	switch c.Role {
-	case "api":
-		return runAPI(ctx, cfg, log)
-	case "worker":
-		return runWorker(ctx, cfg, log)
-	case "migrate":
-		return runMigrate(ctx, cfg, log)
-	case "redrive":
-		return runRedrive(ctx, cfg, log, c.redrive, out)
-	default:
-		return fmt.Errorf("%w: %q", ErrUnknownRole, c.Role)
-	}
+	return c.role.run(ctx, c, cfg, log, out)
 }
