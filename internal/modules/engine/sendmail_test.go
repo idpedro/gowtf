@@ -297,6 +297,7 @@ func TestPublishingRejectsAnInvalidSendMailConfigPointingAtTheField(t *testing.T
 		{"missing subject", `{"from":"loja@exemplo.com","to":"cliente@exemplo.com","text":"Oi"}`, "subject"},
 		{"header injected in the subject", `{"from":"loja@exemplo.com","to":"cliente@exemplo.com","subject":"Oi\r\nBcc: todos@exemplo.com"}`, "subject"},
 		{"subject too long", `{"from":"loja@exemplo.com","to":"cliente@exemplo.com","subject":"` + strings.Repeat("ã", sendmail.MaxSubjectRunes+1) + `"}`, "subject"},
+		{"text too long", `{"from":"loja@exemplo.com","to":"cliente@exemplo.com","subject":"Oi","text":"` + strings.Repeat("a", sendmail.MaxTextBytes+1) + `"}`, "text"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

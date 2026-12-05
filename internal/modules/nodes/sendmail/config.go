@@ -43,6 +43,7 @@ const (
 const (
 	MaxAddressBytes = 254
 	MaxSubjectRunes = 200
+	MaxTextBytes    = 64 << 10
 )
 
 type ConfigError struct {
@@ -90,8 +91,12 @@ func Parse(raw json.RawMessage) (Config, error) {
 		return Config{}, &ConfigError{Field: "subject", Reason: ConfigReasonRequired}
 	case n > MaxSubjectRunes:
 		return Config{}, &ConfigError{Field: "subject", Reason: ConfigReasonTooLong, Detail: fmt.Sprintf("%d characters, want at most %d", n, MaxSubjectRunes)}
+	}
+	switch {
 	case strings.ContainsRune(r.Text, 0):
 		return Config{}, &ConfigError{Field: "text", Reason: ConfigReasonNUL}
+	case len(r.Text) > MaxTextBytes:
+		return Config{}, &ConfigError{Field: "text", Reason: ConfigReasonTooLong, Detail: fmt.Sprintf("%d bytes, want at most %d", len(r.Text), MaxTextBytes)}
 	}
 	c.Subject, c.Text = r.Subject, r.Text
 	return c, nil

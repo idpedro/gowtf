@@ -45,11 +45,12 @@ func longAddress(n int) string {
 	return strings.Repeat("a", n-len(domain)) + domain
 }
 
-func TestParseAcceptsTheLongestSubjectAndAddresses(t *testing.T) {
+func TestParseAcceptsTheLongestSubjectAddressesAndText(t *testing.T) {
 	subject := strings.Repeat("ã", sendmail.MaxSubjectRunes)
 	from, to := longAddress(sendmail.MaxAddressBytes), longAddress(sendmail.MaxAddressBytes)
-	got, err := sendmail.Parse(json.RawMessage(`{"from":"` + from + `","to":"` + to + `","subject":"` + subject + `"}`))
-	if err != nil || got.Subject != subject || got.From.Address != from || got.To.Address != to {
+	text := strings.Repeat("ã", sendmail.MaxTextBytes/2)
+	got, err := sendmail.Parse(json.RawMessage(`{"from":"` + from + `","to":"` + to + `","subject":"` + subject + `","text":"` + text + `"}`))
+	if err != nil || got.Subject != subject || got.From.Address != from || got.To.Address != to || got.Text != text {
 		t.Errorf("Parse = %+v, %v; want the limits accepted", got, err)
 	}
 }
@@ -77,6 +78,7 @@ func TestParseRejectsAnInvalidConfigPointingAtTheField(t *testing.T) {
 		{name: "NUL in the subject", cfg: `{"from":"l@exemplo.com","to":"c@exemplo.com","subject":"s\u0000"}`, field: "subject", reason: sendmail.ConfigReasonNUL},
 		{name: "NUL in the text", cfg: `{"from":"l@exemplo.com","to":"c@exemplo.com","subject":"s","text":"a\u0000b"}`, field: "text", reason: sendmail.ConfigReasonNUL},
 		{name: "subject too long", cfg: `{"from":"l@exemplo.com","to":"c@exemplo.com","subject":"` + strings.Repeat("ã", sendmail.MaxSubjectRunes+1) + `"}`, field: "subject", reason: sendmail.ConfigReasonTooLong},
+		{name: "text too long", cfg: `{"from":"l@exemplo.com","to":"c@exemplo.com","subject":"s","text":"` + strings.Repeat("ã", sendmail.MaxTextBytes/2) + `a"}`, field: "text", reason: sendmail.ConfigReasonTooLong},
 		{name: "to too long", cfg: `{"from":"l@exemplo.com","to":"` + longAddress(sendmail.MaxAddressBytes+1) + `","subject":"s"}`, field: "to", reason: sendmail.ConfigReasonTooLong},
 		{name: "from too long", cfg: `{"from":"` + longAddress(sendmail.MaxAddressBytes+1) + `","to":"c@exemplo.com","subject":"s"}`, field: "from", reason: sendmail.ConfigReasonTooLong},
 		{name: "subject as a number", cfg: `{"from":"l@exemplo.com","to":"c@exemplo.com","subject":42}`, field: "subject", reason: sendmail.ConfigReasonWrongType},
