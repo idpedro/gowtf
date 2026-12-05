@@ -508,6 +508,8 @@ Uma transação, com tudo validado antes da primeira escrita:
 1. Lê a run (filtrada pelo workspace; outro workspace e id inexistente dão `ErrRunNotFound`) e o job `dead` dela.
 2. Sem job na dead letter, recusa: run que não falhou dá `ErrRunNotFailed`, e run `failed` sem job `dead` (erro definitivo, resultado recusado, versão que não roda) dá `ErrNotRedrivable`. A busca do job devolve se achou (`deadJob` → `(Job, bool, error)`), e o "não achou" vira `run.ErrNotDead`, sem depender de o kernel recusar um nó vazio.
 3. O kernel decide: `RunState.Reopen(nodeID)` só reabre run `failed` que tem o passo daquele nó falho. O passo falho é a estrutura que diz qual nó causou a falha; o texto do `Failure` não é lido. Run que não falhou dá `ErrRunNotFailed`; run que falhou em outro nó dá `ErrNotRedrivable`. O estado reaberto volta a `running`, esperando o nó, sem o `Failure`, sem o `FinishedAt` e sem o passo falho no mapa `Steps`.
+
+   O `ErrNotRedrivable` embrulha a causa (`run.ErrNotDead` ou `kernel.ErrNotFailedOnNode`), para que quem usa o comando saiba se faltou o job na dead letter ou se o job enterrado é o de início, que não tem nó. Os outros dois erros têm uma causa só e voltam sem embrulho.
 4. Grava a run reaberta com `UPDATE ... WHERE status = 'failed'`.
 5. Devolve o job a `pending`, para agora, com `WHERE status = 'dead'`: `attempt = 1`, `released = 0`, `last_error` vazio, `redrive + 1` e `redrive_token = lease_token`. O `last_error` é da série anterior; o da série nova chega com o primeiro erro dela.
 

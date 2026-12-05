@@ -232,6 +232,7 @@ func TestOnlyARunThatGaveUpOnAStepCanBeRedriven(t *testing.T) {
 		name    string
 		prepare func(t *testing.T) (h harness, workspaceID, runID string)
 		want    error
+		cause   error
 	}{
 		{name: "completed", prepare: failWith(nil), want: ErrRunNotFailed},
 		{name: "in progress", want: ErrRunNotFailed, prepare: func(t *testing.T) (harness, string, string) {
@@ -259,15 +260,15 @@ func TestOnlyARunThatGaveUpOnAStepCanBeRedriven(t *testing.T) {
 		{name: "not a run id", want: ErrRunNotFound, prepare: func(t *testing.T) (harness, string, string) {
 			return setup(t), "ws-a", "not-a-uuid"
 		}},
-		{name: "failed with a permanent error", prepare: failWith(nodes.Permanent(errors.New("invalid address"))), want: ErrNotRedrivable},
-		{name: "failed on a version that cannot run", want: ErrNotRedrivable, prepare: func(t *testing.T) (harness, string, string) {
+		{name: "failed with a permanent error", prepare: failWith(nodes.Permanent(errors.New("invalid address"))), want: ErrNotRedrivable, cause: run.ErrNotDead},
+		{name: "failed on a version that cannot run", want: ErrNotRedrivable, cause: run.ErrNotDead, prepare: func(t *testing.T) (harness, string, string) {
 			h := setup(t)
 			h.runWorkers(t)
 			id := h.start(t, "ws-a", "00000000-0000-0000-0000-000000000000", `{}`)
 			h.finished(t, "ws-a", id)
 			return h, "ws-a", id
 		}},
-		{name: "failed on a result the database rejects", want: ErrNotRedrivable, prepare: func(t *testing.T) (harness, string, string) {
+		{name: "failed on a result the database rejects", want: ErrNotRedrivable, cause: run.ErrNotDead, prepare: func(t *testing.T) (harness, string, string) {
 			h := setupWith(t, effectFunc(func(context.Context, nodes.Call) (map[string]any, error) {
 				return map[string]any{"text": "a\x00b"}, nil
 			}))
@@ -277,7 +278,7 @@ func TestOnlyARunThatGaveUpOnAStepCanBeRedriven(t *testing.T) {
 			h.finished(t, "ws-a", id)
 			return h, "ws-a", id
 		}},
-		{name: "start buried by the crash limit before reaching a node", want: ErrNotRedrivable, prepare: func(t *testing.T) (harness, string, string) {
+		{name: "start buried by the crash limit before reaching a node", want: ErrNotRedrivable, cause: kernel.ErrNotFailedOnNode, prepare: func(t *testing.T) (harness, string, string) {
 			h := setup(t)
 			version := h.publish(t, "ws-a")
 			id := h.start(t, "ws-a", version, `{"data":{"amount":150}}`)
@@ -301,6 +302,9 @@ func TestOnlyARunThatGaveUpOnAStepCanBeRedriven(t *testing.T) {
 			node, err := h.operator.Redrive(t.Context(), workspaceID, runID)
 			if !errors.Is(err, tt.want) || node != "" {
 				t.Errorf("redrive = %q, %v; want %v", node, err, tt.want)
+			}
+			if tt.cause != nil && !errors.Is(err, tt.cause) {
+				t.Errorf("redrive: err = %v, want the cause %v in the chain", err, tt.cause)
 			}
 			if after := h.snapshot(t); after != before {
 				t.Errorf("a refused redrive changed the database:\nbefore %s\nafter  %s", before, after)

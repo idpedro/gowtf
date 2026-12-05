@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -39,7 +40,7 @@ func (o *Operator) Redrive(ctx context.Context, workspaceID, runID string) (stri
 	case errors.Is(err, kernel.ErrNotFailed):
 		return "", ErrRunNotFailed
 	case errors.Is(err, kernel.ErrNotFailedOnNode), errors.Is(err, run.ErrNotDead):
-		return "", ErrNotRedrivable
+		return "", fmt.Errorf("%w: %w", ErrNotRedrivable, err)
 	case err != nil:
 		return "", err
 	}
