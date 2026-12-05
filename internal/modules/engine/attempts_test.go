@@ -24,12 +24,13 @@ type attemptRow struct {
 	outcome string
 	err     string
 	open    bool
+	redrive int
 }
 
 func (h harness) attempts(t *testing.T, runID string) []attemptRow {
 	t.Helper()
 	rows, err := h.db.Query(t.Context(), `
-		SELECT attempt, lease_token, coalesce(outcome, ''), coalesce(error, ''), finished_at IS NULL
+		SELECT attempt, lease_token, coalesce(outcome, ''), coalesce(error, ''), finished_at IS NULL, redrive
 		FROM step_attempts WHERE run_id = $1 AND node_id = 'notify' ORDER BY lease_token`, runID)
 	if err != nil {
 		t.Fatal(err)
@@ -38,7 +39,7 @@ func (h harness) attempts(t *testing.T, runID string) []attemptRow {
 	var out []attemptRow
 	for rows.Next() {
 		var a attemptRow
-		if err := rows.Scan(&a.attempt, &a.token, &a.outcome, &a.err, &a.open); err != nil {
+		if err := rows.Scan(&a.attempt, &a.token, &a.outcome, &a.err, &a.open, &a.redrive); err != nil {
 			t.Fatal(err)
 		}
 		out = append(out, a)
@@ -58,7 +59,7 @@ func (frozen) ExtendLease(context.Context, run.Job, time.Duration) (bool, error)
 func (h harness) dyingWorker(t *testing.T, name string, concurrency int) {
 	t.Helper()
 	opts := h.engine.workerOpts
-	opts.Concurrency, opts.BatchSize, opts.Lease, opts.Grace = concurrency, concurrency, 400*time.Millisecond, 100*time.Millisecond
+	opts.Concurrency, opts.BatchSize, opts.Lease, opts.Grace = concurrency, concurrency, time.Minute, 100*time.Millisecond
 	w := worker.New(frozen{h.engine.runs}, h.engine.versions, h.engine.nodes, h.engine.log.With(slog.String("worker", name)), opts)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -70,6 +71,14 @@ func (h harness) dyingWorker(t *testing.T, name string, concurrency int) {
 			t.Errorf("worker %s: %v", name, err)
 		}
 	})
+}
+
+// crash waits for the effect call of a dying worker and expires its lease, as if the worker had died mid-effect.
+func (h harness) crash(t *testing.T, fx *effect) call {
+	t.Helper()
+	c := fx.next(t)
+	h.expireLeases(t)
+	return c
 }
 
 type effectFunc func(ctx context.Context, call nodes.Call) (map[string]any, error)
@@ -115,7 +124,7 @@ func TestAWorkerThatDiesMidStepIsReplacedAndAResendableEffectRunsAgain(t *testin
 
 	h.dyingWorker(t, "first", 1)
 	id := h.start(t, "ws-a", version, `{}`)
-	fx.next(t)
+	h.crash(t, fx)
 
 	h.worker(t, "second", time.Minute)
 	again := fx.next(t)
@@ -138,7 +147,7 @@ func TestAWorkerThatDiesMidStepFailsAnEffectThatMustNotRunTwice(t *testing.T) {
 
 	h.dyingWorker(t, "first", 1)
 	id := h.start(t, "ws-a", version, `{}`)
-	fx.next(t)
+	h.crash(t, fx)
 
 	h.worker(t, "second", time.Minute)
 	r := h.finished(t, "ws-a", id)
@@ -152,8 +161,8 @@ func TestAWorkerThatDiesMidStepFailsAnEffectThatMustNotRunTwice(t *testing.T) {
 	if got := h.attempts(t, id); len(got) != 1 || got[0].outcome != "uncertain" {
 		t.Errorf("attempts = %+v, want only the dead worker's attempt, uncertain", got)
 	}
-	if j := h.notifyJob(t, id); j.status != "done" {
-		t.Errorf("notify job = %+v, want done", j)
+	if j := h.notifyJob(t, id); j.status != "dead" || j.lastError == nil || *j.lastError != worker.UncertainEffect {
+		t.Errorf("notify job = %+v, want dead with the uncertain effect, waiting for a person", j)
 	}
 	time.Sleep(50 * time.Millisecond)
 	fx.noMoreCalls(t)
@@ -167,7 +176,7 @@ func TestAJobThatKeepsCrashingTheWorkerGoesToTheDeadLetter(t *testing.T) {
 	h.dyingWorker(t, "crashing", 8)
 	id := h.start(t, "ws-a", version, `{}`)
 	for range h.engine.workerOpts.CrashLimit {
-		fx.next(t)
+		h.crash(t, fx)
 	}
 	r := h.finished(t, "ws-a", id)
 

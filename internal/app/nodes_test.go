@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -86,7 +87,11 @@ func TestOnlyTheWorkerWarnsThatPrivateNetworksAreAllowed(t *testing.T) {
 			log := slog.New(slog.NewTextHandler(&logs, nil))
 			cfg := config.Config{DatabaseURL: "://unreachable", NodesHTTPAllowPrivateNetworks: tt.allow}
 
-			if err := Run(t.Context(), tt.role, cfg, log); err == nil {
+			c, err := Parse([]string{tt.role})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := Run(t.Context(), c, cfg, log, io.Discard); err == nil {
 				t.Fatal("want the run to stop at the database")
 			}
 

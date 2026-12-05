@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	lease   = 30 * time.Second
-	version = "00000000-0000-0000-0000-0000000000aa"
+	uniqueViolation = "23505"
+	lease           = 30 * time.Second
+	version         = "00000000-0000-0000-0000-0000000000aa"
 )
 
 var trigger = json.RawMessage(`{"data":{"amount":150}}`)
@@ -976,5 +977,210 @@ func TestACommitTheDatabaseRejectsReturnsARejectedErrorAndWritesNothing(t *testi
 	}
 	if n := count(t, db, "SELECT count(*) FROM step_executions WHERE node_id = 'notify'"); n != 0 {
 		t.Errorf("notify steps = %d, want 0", n)
+	}
+}
+
+func failedNotify(before kernel.RunState) kernel.RunState {
+	after := withNotify(before, kernel.StepFailed, "gave up after 2 attempts: mailbox full")
+	after.Status, after.Failure, after.FinishedAt = kernel.RunFailed, `node "notify" failed: gave up`, time.Now()
+	return after
+}
+
+func deadNotify(t *testing.T) (*run.Store, *pgxpool.Pool, string, run.Job) {
+	t.Helper()
+	s, db := setup(t)
+	id, job := effectJob(t, s, "ws-a")
+	if err := s.StartAttempt(t.Context(), job, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Retry(t.Context(), job, 0, "mailbox full", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	released := claimOne(t, s, lease)
+	if err := s.StartAttempt(t.Context(), released, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.Release(t.Context(), released, 0); err != nil || !ok {
+		t.Fatalf("release: %v, %v", ok, err)
+	}
+	last := claimOne(t, s, lease)
+	if !last.Uncertain || last.Attempt != 2 || last.Released != 1 {
+		t.Fatalf("last claim = %+v, want an uncertain attempt 2 released once", last)
+	}
+	r, err := s.Load(t.Context(), "ws-a", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Bury(t.Context(), last, "mailbox full", r.State, failedNotify(r.State), nil); err != nil {
+		t.Fatalf("bury: %v", err)
+	}
+	return s, db, id, last
+}
+
+func TestRedriveReopensTheRunAndReturnsTheDeadJobToTheQueueForANewSeries(t *testing.T) {
+	s, db, id, buried := deadNotify(t)
+
+	node, err := s.Redrive(t.Context(), "ws-a", id)
+	if err != nil || node != "notify" {
+		t.Fatalf("redrive = %q, %v; want notify", node, err)
+	}
+	j := jobOf(t, db, buried.ID)
+	if j.status != "pending" || j.attempt != 1 || j.released != 0 || j.token != buried.LeaseToken || j.waitsMs > 0 {
+		t.Errorf("job = %+v, want pending now on attempt 1, never released, with its lease token", j)
+	}
+	if j.lastError != nil {
+		t.Errorf("job last error = %q, want none: the error belongs to the series before the redrive", *j.lastError)
+	}
+	r, err := s.Load(t.Context(), "ws-a", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.State.Status != kernel.RunRunning || r.State.Current != "notify" || r.State.Failure != "" || !r.State.FinishedAt.IsZero() {
+		t.Errorf("run = %+v, want running on notify again, without the failure", r.State)
+	}
+	if _, ok := r.State.Steps["notify"]; ok {
+		t.Errorf("steps = %+v, want the failed notify step out of the reopened run", r.State.Steps)
+	}
+	if _, ok := r.State.Steps["big"]; !ok {
+		t.Errorf("steps = %+v, want the steps before notify kept", r.State.Steps)
+	}
+
+	again := claimOne(t, s, lease)
+	if again.ID != buried.ID || again.Redrive != 1 || again.LeaseToken != buried.LeaseToken+1 {
+		t.Errorf("claim after the redrive = %+v, want the same job, redrive 1, the next lease token", again)
+	}
+	if again.Uncertain || again.FinishedAttempts != 0 || again.ClaimsWithoutResult() != 1 {
+		t.Errorf("claim after the redrive = %+v with %d claims without a result, want only the attempts and claims since the redrive",
+			again, again.ClaimsWithoutResult())
+	}
+}
+
+func TestAStepAfterARedriveIsAddedToTheHistoryAndTheRunReadsTheLatest(t *testing.T) {
+	s, db, id, _ := deadNotify(t)
+	if _, err := s.Redrive(t.Context(), "ws-a", id); err != nil {
+		t.Fatal(err)
+	}
+	job := claimOne(t, s, lease)
+	if err := s.StartAttempt(t.Context(), job, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.Load(t.Context(), "ws-a", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Commit(t.Context(), job, r.State, withNotify(r.State, kernel.StepCompleted, ""), nil); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	got, err := s.Load(t.Context(), "ws-a", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if step := got.State.Steps["notify"]; step.Status != kernel.StepCompleted {
+		t.Errorf("notify = %+v, want the step of the redrive", step)
+	}
+	const steps = "SELECT count(*) FROM step_executions WHERE run_id = $1 AND node_id = 'notify' AND status = $2 AND redrive = $3"
+	if n := count(t, db, steps, id, "failed", 0); n != 1 {
+		t.Errorf("failed notify steps before the redrive = %d, want 1 kept in the history", n)
+	}
+	if n := count(t, db, steps, id, "completed", 1); n != 1 {
+		t.Errorf("completed notify steps of the redrive = %d, want 1", n)
+	}
+	if n := count(t, db, "SELECT count(*) FROM step_attempts WHERE run_id = $1 AND redrive = 1 AND outcome = 'completed'", id); n != 1 {
+		t.Errorf("completed attempts of the redrive = %d, want 1", n)
+	}
+}
+
+func TestRedriveChangesNothingWhenTheJobCannotBeReopened(t *testing.T) {
+	s, db, id, buried := deadNotify(t)
+	if _, err := db.Exec(t.Context(), "ALTER TABLE jobs ADD CONSTRAINT refuse_redrive CHECK (redrive = 0) NOT VALID"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.Redrive(t.Context(), "ws-a", id); err == nil {
+		t.Fatal("redrive: expected an error")
+	}
+	if j := jobOf(t, db, buried.ID); j.status != "dead" {
+		t.Errorf("job = %+v, want it still dead", j)
+	}
+	if r, _ := s.Load(t.Context(), "ws-a", id); r.State.Status != kernel.RunFailed {
+		t.Errorf("run = %+v, want it still failed", r.State)
+	}
+}
+
+func TestRedriveIsScopedToTheWorkspace(t *testing.T) {
+	s, db, id, buried := deadNotify(t)
+
+	if _, err := s.Redrive(t.Context(), "ws-b", id); !errors.Is(err, run.ErrNotFound) {
+		t.Errorf("redrive from another workspace: err = %v, want ErrNotFound", err)
+	}
+	if j := jobOf(t, db, buried.ID); j.status != "dead" {
+		t.Errorf("job = %+v, want it still dead", j)
+	}
+}
+
+func TestRedriveOfAFailedRunWithoutAJobInTheDeadLetterSaysSo(t *testing.T) {
+	s, db := setup(t)
+	id, job := effectJob(t, s, "ws-a")
+	if err := s.StartAttempt(t.Context(), job, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.Load(t.Context(), "ws-a", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Commit(t.Context(), job, r.State, failedNotify(r.State), nil); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	if _, err := s.Redrive(t.Context(), "ws-a", id); !errors.Is(err, run.ErrNotDead) {
+		t.Errorf("redrive of a run whose job is done: err = %v, want ErrNotDead", err)
+	}
+	if j := jobOf(t, db, job.ID); j.status != "done" {
+		t.Errorf("job = %+v, want it still done", j)
+	}
+	if r, _ := s.Load(t.Context(), "ws-a", id); r.State.Status != kernel.RunFailed {
+		t.Errorf("run = %+v, want it still failed", r.State)
+	}
+}
+
+func TestARunHasAtMostOneJobInTheDeadLetter(t *testing.T) {
+	_, db, id, _ := deadNotify(t)
+
+	_, err := db.Exec(t.Context(), "UPDATE jobs SET status = 'dead' WHERE run_id = $1 AND node_id IS NULL", id)
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != uniqueViolation {
+		t.Fatalf("a second dead job in the run: err = %v, want a unique violation", err)
+	}
+}
+
+func TestARunHasOneJobPerNode(t *testing.T) {
+	s, db := setup(t)
+	id, _ := effectJob(t, s, "ws-a")
+	insert := func(nodeID *string) error {
+		_, err := db.Exec(t.Context(), "INSERT INTO jobs (workspace_id, run_id, node_id) VALUES ('ws-a', $1, $2)", id, nodeID)
+		return err
+	}
+	notify, other := "notify", "audit"
+
+	for _, tt := range []struct {
+		name string
+		node *string
+	}{
+		{"a second job for the node", &notify},
+		{"a second start job", nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var pgErr *pgconn.PgError
+			if err := insert(tt.node); !errors.As(err, &pgErr) || pgErr.Code != uniqueViolation {
+				t.Fatalf("err = %v, want a unique violation", err)
+			}
+		})
+	}
+	if err := insert(&other); err != nil {
+		t.Errorf("a job for another node of the run: %v", err)
+	}
+	if n := count(t, db, "SELECT count(*) FROM jobs WHERE run_id = $1", id); n != 3 {
+		t.Errorf("jobs of the run = %d, want the start job, notify and audit", n)
 	}
 }

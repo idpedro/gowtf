@@ -22,6 +22,7 @@ import (
 
 type harness struct {
 	engine    *Module
+	operator  *Operator
 	workflows *workflows.Facade
 	db        *pgxpool.Pool
 	logs      *logBuffer
@@ -56,7 +57,8 @@ func setupNodes(t *testing.T, reg *nodes.Registry) harness {
 	m := New(Deps{DB: db, Logger: log, Nodes: reg, Versions: wf.Facade()})
 	m.workerOpts.PollInterval = 10 * time.Millisecond
 	m.workerOpts.Retry.Base, m.workerOpts.Retry.Cap = time.Millisecond, 5*time.Millisecond
-	return harness{engine: m, workflows: wf.Facade(), db: db, logs: logs}
+	op := NewOperator(OperatorDeps{DB: db, Logger: log})
+	return harness{engine: m, operator: op, workflows: wf.Facade(), db: db, logs: logs}
 }
 
 func (h harness) runWorkers(t *testing.T) {

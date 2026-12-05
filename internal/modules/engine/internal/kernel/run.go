@@ -2,9 +2,15 @@ package kernel
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"time"
+)
+
+var (
+	ErrNotFailed       = errors.New("kernel: the run has not failed")
+	ErrNotFailedOnNode = errors.New("kernel: the run did not fail on this node")
 )
 
 type RunStatus string
@@ -79,4 +85,21 @@ func (r RunState) Abort(now time.Time, reason string) RunState {
 	}
 	r, _ = r.fail(now, reason)
 	return r
+}
+
+func (r RunState) Reopen(nodeID string) (RunState, error) {
+	if r.Status != RunFailed {
+		return r, ErrNotFailed
+	}
+	if step, ok := r.Steps[nodeID]; !ok || step.Status != StepFailed {
+		return r, fmt.Errorf("%w: %q", ErrNotFailedOnNode, nodeID)
+	}
+	steps := maps.Clone(r.Steps)
+	delete(steps, nodeID)
+	r.Steps = steps
+	r.Status = RunRunning
+	r.Current = nodeID
+	r.Failure = ""
+	r.FinishedAt = time.Time{}
+	return r, nil
 }

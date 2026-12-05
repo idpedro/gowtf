@@ -18,7 +18,7 @@ SET status       = 'running',
     lease_token  = j.lease_token + 1
 FROM next
 WHERE j.id = next.id
-RETURNING j.id, j.workspace_id, j.run_id, j.node_id, j.lease_token, j.attempt, j.released;
+RETURNING j.id, j.workspace_id, j.run_id, j.node_id, j.lease_token, j.attempt, j.released, j.redrive, j.redrive_token;
 
 -- name: FinishJob :execrows
 UPDATE jobs
@@ -51,3 +51,20 @@ WHERE id = sqlc.arg(id) AND workspace_id = sqlc.arg(workspace_id) AND lease_toke
 UPDATE jobs
 SET status = 'dead', locked_until = NULL, last_error = sqlc.arg(last_error)::text
 WHERE id = sqlc.arg(id) AND workspace_id = sqlc.arg(workspace_id) AND lease_token = sqlc.arg(lease_token) AND status = 'running';
+
+-- name: GetDeadJob :one
+SELECT id, node_id
+FROM jobs
+WHERE workspace_id = sqlc.arg(workspace_id) AND run_id = sqlc.arg(run_id) AND status = 'dead';
+
+-- name: RedriveJob :execrows
+UPDATE jobs
+SET status        = 'pending',
+    run_at        = now(),
+    locked_until  = NULL,
+    attempt       = 1,
+    released      = 0,
+    last_error    = NULL,
+    redrive       = redrive + 1,
+    redrive_token = lease_token
+WHERE id = sqlc.arg(id) AND workspace_id = sqlc.arg(workspace_id) AND status = 'dead';

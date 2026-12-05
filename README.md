@@ -69,6 +69,16 @@ go test -v ./internal/modules/engine/      # só a engine, mostrando cada teste
 
 Os testes que precisam do banco são pulados quando `DATABASE_URL` não está definido. Cada um migra um schema próprio, com nome aleatório, e o apaga no fim.
 
+### Reabrir uma execução que falhou (redrive)
+
+Uma execução que esgotou as tentativas, parou por efeito incerto ou bateu no limite de crashes fica `failed`, com o job na dead letter. Depois de corrigir a causa, o redrive a continua do passo que falhou, sem repetir os passos que já deram certo:
+
+```bash
+go run ./cmd/gowtf redrive --workspace acme <run-id>
+```
+
+O comando só precisa do `DATABASE_URL`; o worker que estiver rodando pega o passo. Ele devolve um erro, sem mudar nada, quando a execução não existe no workspace, não falhou, ou falhou por outro motivo (erro definitivo, versão que não roda). Detalhes em [04 · Engine](docs/04-engine.md#redrive-reabrir-uma-execução-que-desistiu).
+
 ### Antes de commitar
 
 ```bash

@@ -99,7 +99,25 @@ func (repository) update(ctx context.Context, db store.DBTX, workspaceID string,
 	return nil
 }
 
-func (repository) insertStep(ctx context.Context, db store.DBTX, workspaceID, runID string, s kernel.StepResult) error {
+func (repository) reopen(ctx context.Context, db store.DBTX, workspaceID string, s kernel.RunState) error {
+	n, err := store.New(db).ReopenRun(ctx, store.ReopenRunParams{
+		WorkspaceID: workspaceID,
+		ID:          s.ID,
+		Status:      string(s.Status),
+		CurrentNode: ref(s.Current),
+		Failure:     ref(s.Failure),
+		FinishedAt:  refTime(s.FinishedAt),
+	})
+	if err != nil {
+		return fmt.Errorf("reopen run %s: %w", s.ID, err)
+	}
+	if n == 0 {
+		return kernel.ErrNotFailed
+	}
+	return nil
+}
+
+func (repository) insertStep(ctx context.Context, db store.DBTX, workspaceID, runID string, redrive int, s kernel.StepResult) error {
 	var stepErr []byte
 	if s.Error != nil {
 		var err error
@@ -111,6 +129,7 @@ func (repository) insertStep(ctx context.Context, db store.DBTX, workspaceID, ru
 		WorkspaceID: workspaceID,
 		RunID:       runID,
 		NodeID:      s.NodeID,
+		Redrive:     int32(redrive), //nolint:gosec // a job is redriven by hand, far below the int32 limit
 		Status:      string(s.Status),
 		Branch:      ref(string(s.Branch)),
 		Output:      s.Output,
@@ -140,16 +159,40 @@ func (repository) claim(ctx context.Context, db store.DBTX, limit int, lease tim
 	jobs := make([]Job, len(rows))
 	for i, r := range rows {
 		jobs[i] = Job{
-			ID:          r.ID,
-			WorkspaceID: r.WorkspaceID,
-			RunID:       r.RunID,
-			NodeID:      deref(r.NodeID),
-			LeaseToken:  r.LeaseToken,
-			Attempt:     int(r.Attempt),
-			Released:    int(r.Released),
+			ID:           r.ID,
+			WorkspaceID:  r.WorkspaceID,
+			RunID:        r.RunID,
+			NodeID:       deref(r.NodeID),
+			LeaseToken:   r.LeaseToken,
+			Attempt:      int(r.Attempt),
+			Released:     int(r.Released),
+			Redrive:      int(r.Redrive),
+			RedriveToken: r.RedriveToken,
 		}
 	}
 	return jobs, nil
+}
+
+func (repository) deadJob(ctx context.Context, db store.DBTX, workspaceID, runID string) (Job, bool, error) {
+	r, err := store.New(db).GetDeadJob(ctx, store.GetDeadJobParams{WorkspaceID: workspaceID, RunID: runID})
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return Job{}, false, nil
+	case err != nil:
+		return Job{}, false, fmt.Errorf("find the dead job of run %s: %w", runID, err)
+	}
+	return Job{ID: r.ID, WorkspaceID: workspaceID, RunID: runID, NodeID: deref(r.NodeID)}, true, nil
+}
+
+func (repository) redrive(ctx context.Context, db store.DBTX, j Job) error {
+	n, err := store.New(db).RedriveJob(ctx, store.RedriveJobParams{ID: j.ID, WorkspaceID: j.WorkspaceID})
+	if err != nil {
+		return fmt.Errorf("redrive job %s: %w", j.ID, err)
+	}
+	if n == 0 {
+		return fmt.Errorf("redrive job %s: %w", j.ID, ErrNotDead)
+	}
+	return nil
 }
 
 func (repository) finish(ctx context.Context, db store.DBTX, j Job) error {

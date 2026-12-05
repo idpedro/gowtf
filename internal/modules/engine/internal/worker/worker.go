@@ -307,7 +307,8 @@ func (w *Worker) uncertain(ctx context.Context, job run.Job, g kernel.Graph, sta
 	}
 	if spec.OnUncertain == nodes.Fail {
 		log.WarnContext(ctx, "uncertain effect, failing the step without running it")
-		return w.step(g, state, failed(kernel.StepResult{NodeID: n.ID, Started: now}, now, UncertainEffect)), true
+		final := w.step(g, state, failed(kernel.StepResult{NodeID: n.ID, Started: now}, now, UncertainEffect))
+		return buried{reason: UncertainEffect, after: final.after, cmds: final.cmds}, true
 	}
 	log.InfoContext(ctx, "uncertain effect, running it again")
 	return nil, false
