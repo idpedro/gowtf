@@ -18,3 +18,7 @@ type Fail struct{ Reason string }
 func (RunAction) isCommand() {}
 func (Complete) isCommand()  {}
 func (Fail) isCommand()      {}
+
+func IdempotencyKey(runID, nodeID string) string {
+	return runID + ":" + nodeID
+}

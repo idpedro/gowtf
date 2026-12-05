@@ -12,11 +12,15 @@ import (
 )
 
 type workerQueue interface {
-	Claim(ctx context.Context, limit int, lease time.Duration) ([]run.Job, error)
+	Claim(ctx context.Context, limit int, lease time.Duration, now time.Time) ([]run.Job, error)
 	ExtendLease(ctx context.Context, job run.Job, lease time.Duration) (bool, error)
-	Release(ctx context.Context, job run.Job) (bool, error)
+	Release(ctx context.Context, job run.Job, delay time.Duration) (bool, error)
 	Load(ctx context.Context, workspaceID, runID string) (run.Run, error)
+	StartAttempt(ctx context.Context, job run.Job, started time.Time) error
 	Commit(ctx context.Context, job run.Job, before, after kernel.RunState, cmds []kernel.Command) error
+	Retry(ctx context.Context, job run.Job, delay time.Duration, lastError string, failedAt time.Time) error
+	Bury(ctx context.Context, job run.Job, lastError string, before, after kernel.RunState, cmds []kernel.Command) error
+	BuryUncertain(ctx context.Context, job run.Job, lastError, cause string, before, after kernel.RunState, cmds []kernel.Command) error
 }
 
 type stoppable struct {
@@ -160,8 +164,8 @@ type signalOnClaim struct {
 	once   sync.Once
 }
 
-func (s *signalOnClaim) Claim(ctx context.Context, limit int, lease time.Duration) ([]run.Job, error) {
-	jobs, err := s.Store.Claim(ctx, limit, lease)
+func (s *signalOnClaim) Claim(ctx context.Context, limit int, lease time.Duration, now time.Time) ([]run.Job, error) {
+	jobs, err := s.Store.Claim(ctx, limit, lease, now)
 	if len(jobs) > 0 {
 		s.once.Do(s.signal)
 	}

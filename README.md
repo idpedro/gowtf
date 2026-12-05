@@ -17,7 +17,7 @@ O mesmo schema alimenta a validação na entrada, o autocomplete no editor e a c
 
 ## Status
 
-**M0 · Fundação** concluído: layout do monólito modular, fronteiras verificadas no CI, Postgres com um schema por módulo e o admin conversando com a API. **M1 · Núcleo puro** concluído: `Kernel.Advance` decide o próximo passo sem banco, rede nem relógio, com predicados registrados para as condições. **M2 · Registro de nós e compilação** concluído: tipos de nó como plug-ins (`trigger`, `condition` com AST, `end`) e um compilador que valida o grafo e aponta o nó de cada erro. **M3 · Persistência, fila e workers** concluído: execuções no Postgres, claim com `SKIP LOCKED`, lease com heartbeat e fencing token, commit atômico do passo com o próximo job, e desligamento que drena sem perder jobs. Próximo: **M4**, efeitos colaterais. Plano completo em [08 · Milestones](docs/08-milestones.md).
+**M0 · Fundação** concluído: layout do monólito modular, fronteiras verificadas no CI, Postgres com um schema por módulo e o admin conversando com a API. **M1 · Núcleo puro** concluído: `Kernel.Advance` decide o próximo passo sem banco, rede nem relógio, com predicados registrados para as condições. **M2 · Registro de nós e compilação** concluído: tipos de nó como plug-ins (`trigger`, `condition` com AST, `end`) e um compilador que valida o grafo e aponta o nó de cada erro. **M3 · Persistência, fila e workers** concluído: execuções no Postgres, claim com `SKIP LOCKED`, lease com heartbeat e fencing token, commit atômico do passo com o próximo job, e desligamento que drena sem perder jobs. **M4 · Efeitos colaterais** concluído: nós `http` e `send_mail`, retries com backoff e dead letter, tentativas registradas com a regra de cada tipo de nó para o efeito incerto, e o redrive; um worker que morre depois de enviar um e-mail não gera um segundo no Mailpit. Próximo: **M5**, tempo e paralelismo. Plano completo em [08 · Milestones](docs/08-milestones.md).
 
 ## Rodar
 
@@ -67,7 +67,17 @@ set -a; . ./.env; set +a                   # fora do task, carregue o .env antes
 go test -v ./internal/modules/engine/      # só a engine, mostrando cada teste
 ```
 
-Os testes que precisam do banco são pulados quando `DATABASE_URL` não está definido. Cada um migra um schema próprio, com nome aleatório, e o apaga no fim.
+Os testes que precisam do banco são pulados quando `DATABASE_URL` não está definido. Cada um migra um schema próprio, com nome aleatório, e o apaga no fim. Os do `send_mail` contra o Mailpit precisam também de `MAILPIT_URL` e `NODES_SMTP_ADDR` (estão no `.env.example`), e no CI (com a variável `CI` definida) falham em vez de pular sem elas; cada teste procura só as mensagens com o `Message-ID` da sua execução e não apaga a caixa. Os e-mails ficam em http://127.0.0.1:58025.
+
+### Reabrir uma execução que falhou (redrive)
+
+Uma execução que esgotou as tentativas, parou por efeito incerto ou bateu no limite de crashes fica `failed`, com o job na dead letter. Depois de corrigir a causa, o redrive a continua do passo que falhou, sem repetir os passos que já deram certo:
+
+```bash
+go run ./cmd/gowtf redrive --workspace acme <run-id>
+```
+
+O comando só precisa do `DATABASE_URL`; o worker que estiver rodando pega o passo. Ele devolve um erro, sem mudar nada, quando a execução não existe no workspace, não falhou, ou falhou por outro motivo (erro definitivo, versão que não roda). Detalhes em [04 · Engine](docs/04-engine.md#redrive-reabrir-uma-execução-que-desistiu).
 
 ### Antes de commitar
 
@@ -92,8 +102,11 @@ Um `.env` na raiz alimenta o Docker Compose, o Taskfile e o admin. Pelo `task`, 
 | `WORKER_CONCURRENCY` | `4` | Passos em paralelo por worker |
 | `WORKER_BATCH_SIZE` | `10` | Máximo de jobs por claim; o claim nunca pega mais que as vagas livres |
 | `SHUTDOWN_TIMEOUT` | `25s` | Prazo para a API e o worker terminarem o que estão fazendo depois de um SIGTERM; abaixo dos 30s do Kubernetes |
+| `NODES_HTTP_ALLOW_PRIVATE_NETWORKS` | `false` | `true` deixa o nó `http` chamar loopback, redes privadas e link-local (um serviço em `localhost`). Só para dev: em produção, um workflow alcançaria a rede interna (SSRF) |
+| `NODES_SMTP_ADDR` | `127.0.0.1:51025` | Servidor SMTP (`host:porta`) do nó `send_mail`; o padrão é o Mailpit do Compose. Sem autenticação nem TLS por enquanto: em produção, só um relay numa rede confiável |
 | `PG_PORT` | `56432` | Porta do Postgres no host (Compose) |
 | `MAILPIT_SMTP_PORT` / `MAILPIT_WEB_PORT` | `51025` / `58025` | Portas do Mailpit no host (Compose) |
+| `MAILPIT_URL` | sem padrão | Só para os testes: a API do Mailpit, onde os testes do `send_mail` contam as mensagens. Sem ela (ou sem `NODES_SMTP_ADDR`), esses testes são pulados, menos no CI, onde falham |
 | `GOWTF_API_URL` | `http://127.0.0.1:8080` | Para onde o admin encaminha `/api` em dev |
 
 O `.env.example` traz os valores de dev (logs em texto e em `debug`, API só em `127.0.0.1`). Como as variáveis são lidas e como criar uma nova: [Ambiente](docs/conventions/environment.md).
@@ -113,7 +126,7 @@ Convenções para quem vai mexer no código: [AGENTS.md](AGENTS.md).
 | [07 · Confiabilidade e caos](docs/07-reliability-and-chaos.md) | Garantias, invariantes, experimentos de caos e game days |
 | [08 · Milestones](docs/08-milestones.md) | Épicos, milestones, entregas e critérios de pronto |
 | [Glossário](docs/glossary.md) | Termos usados na documentação |
-| [Convenções](docs/conventions/) | Como o código é organizado: módulos, ambiente, admin |
+| [Convenções](docs/conventions/) | Como o código é organizado e como os cards são escritos: módulos, ambiente, admin, cards |
 | [ADRs](docs/adr/) | Registro das decisões de arquitetura |
 
 ## Épicos

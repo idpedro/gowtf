@@ -15,3 +15,4 @@ Registro das decisões de arquitetura. Cada ADR é curto: contexto, decisão, al
 | [0008](0008-rest-with-sideloading.md) | REST com sideloading para autoria e histórico | Proposto |
 | [0009](0009-admin-tanstack-start.md) | Admin em TanStack Start, consumindo só a API pública | Aceito |
 | [0010](0010-identity-module.md) | Módulo identity como dono de usuários, workspaces e API keys | Aceito |
+| [0011](0011-uncertain-effect-per-node-type.md) | O tipo de nó decide o que fazer com um efeito incerto | Aceito |

@@ -22,6 +22,7 @@ import (
 
 type harness struct {
 	engine    *Module
+	operator  *Operator
 	workflows *workflows.Facade
 	db        *pgxpool.Pool
 	logs      *logBuffer
@@ -29,10 +30,11 @@ type harness struct {
 
 func registry(notify nodes.Executor) *nodes.Registry {
 	r := nodes.NewRegistry()
-	r.Register(trigger.Spec, nil)
-	r.Register(condition.Spec, condition.Predicate{})
-	r.Register(end.Spec, nil)
-	r.Register(notifySpec, notify)
+	r.RegisterTrigger(trigger.Spec)
+	r.RegisterCompute(condition.Spec, condition.Predicate{})
+	r.RegisterEnd(end.Spec)
+	r.RegisterEffect(notifySpec, notify)
+	r.RegisterEffect(notifyOnceSpec, notify)
 	return r
 }
 
@@ -43,22 +45,33 @@ func setup(t *testing.T) harness {
 
 func setupWith(t *testing.T, notify nodes.Executor) harness {
 	t.Helper()
+	return setupNodes(t, registry(notify))
+}
+
+func setupNodes(t *testing.T, reg *nodes.Registry) harness {
+	t.Helper()
 	logs := &logBuffer{}
 	log := slog.New(slog.NewTextHandler(logs, nil))
-	reg := registry(notify)
 	db := databasetest.Schema(t, Migrations())
 	wf := workflows.New(workflows.Deps{DB: databasetest.Schema(t, workflows.Migrations()), Logger: log, Nodes: reg})
 	m := New(Deps{DB: db, Logger: log, Nodes: reg, Versions: wf.Facade()})
 	m.workerOpts.PollInterval = 10 * time.Millisecond
-	return harness{engine: m, workflows: wf.Facade(), db: db, logs: logs}
+	m.workerOpts.Retry.Base, m.workerOpts.Retry.Cap = time.Millisecond, 5*time.Millisecond
+	op := NewOperator(OperatorDeps{DB: db, Logger: log})
+	return harness{engine: m, operator: op, workflows: wf.Facade(), db: db, logs: logs}
 }
 
 func (h harness) runWorkers(t *testing.T) {
 	t.Helper()
+	h.runWorkersWith(t, WorkerOptions{Concurrency: 4, BatchSize: 10, Grace: time.Second})
+}
+
+func (h harness) runWorkersWith(t *testing.T, o WorkerOptions) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- h.engine.RunWorkers(ctx, WorkerOptions{Concurrency: 4, BatchSize: 10, Grace: time.Second})
+		done <- h.engine.RunWorkers(ctx, o)
 	}()
 	t.Cleanup(func() {
 		cancel()

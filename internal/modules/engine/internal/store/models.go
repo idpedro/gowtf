@@ -9,14 +9,19 @@ import (
 )
 
 type Job struct {
-	ID          string
-	WorkspaceID string
-	RunID       string
-	NodeID      *string
-	Status      string
-	RunAt       time.Time
-	LeaseToken  int64
-	LockedUntil *time.Time
+	ID           string
+	WorkspaceID  string
+	RunID        string
+	NodeID       *string
+	Status       string
+	RunAt        time.Time
+	LeaseToken   int64
+	LockedUntil  *time.Time
+	Attempt      int32
+	LastError    *string
+	Released     int32
+	Redrive      int32
+	RedriveToken int64
 }
 
 type Run struct {
@@ -32,6 +37,19 @@ type Run struct {
 	FinishedAt        *time.Time
 }
 
+type StepAttempt struct {
+	WorkspaceID string
+	RunID       string
+	NodeID      string
+	Attempt     int32
+	LeaseToken  int64
+	StartedAt   time.Time
+	FinishedAt  *time.Time
+	Outcome     *string
+	Error       *string
+	Redrive     int32
+}
+
 type StepExecution struct {
 	WorkspaceID string
 	RunID       string
@@ -42,4 +60,5 @@ type StepExecution struct {
 	Error       []byte
 	StartedAt   time.Time
 	FinishedAt  time.Time
+	Redrive     int32
 }

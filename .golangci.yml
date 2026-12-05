@@ -133,6 +133,8 @@ linters:
         compute-nodes:
           files:
             - "**/internal/modules/nodes/**"
+            - "!**/internal/modules/nodes/http/**"
+            - "!**/internal/modules/nodes/sendmail/**"
           list-mode: lax
           allow:
             - github.com/idpedro/gowtf/internal/modules/nodes

@@ -22,9 +22,9 @@ func setup(t *testing.T) (*workflows.Facade, *pgxpool.Pool) {
 	t.Helper()
 	db := databasetest.Schema(t, workflows.Migrations())
 	r := nodes.NewRegistry()
-	r.Register(trigger.Spec, nil)
-	r.Register(condition.Spec, condition.Predicate{})
-	r.Register(end.Spec, nil)
+	r.RegisterTrigger(trigger.Spec)
+	r.RegisterCompute(condition.Spec, condition.Predicate{})
+	r.RegisterEnd(end.Spec)
 	m := workflows.New(workflows.Deps{DB: db, Logger: slog.New(slog.DiscardHandler), Nodes: r})
 	return m.Facade(), db
 }

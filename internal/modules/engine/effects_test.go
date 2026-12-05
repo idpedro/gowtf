@@ -22,23 +22,26 @@ type notifyConfig struct {
 	To string `json:"to"`
 }
 
-var notifySpec = nodes.Spec{
-	Type: "notify",
-	Kind: nodes.KindEffect,
-	ParseConfig: func(raw json.RawMessage) (any, error) {
-		var c notifyConfig
-		if err := json.Unmarshal(raw, &c); err != nil {
-			return nil, err
-		}
-		if c.To == "" {
-			return nil, errors.New("to is required")
-		}
-		return c, nil
-	},
+func parseNotify(raw json.RawMessage) (any, error) {
+	var c notifyConfig
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return nil, err
+	}
+	if c.To == "" {
+		return nil, errors.New("to is required")
+	}
+	return c, nil
 }
+
+var (
+	notifySpec     = nodes.Spec{Type: "notify", Kind: nodes.KindEffect, OnUncertain: nodes.Resend, ParseConfig: parseNotify}
+	notifyOnceSpec = nodes.Spec{Type: "notify_once", Kind: nodes.KindEffect, OnUncertain: nodes.Fail, ParseConfig: parseNotify}
+)
 
 type call struct {
 	to      string
+	key     string
+	attempt int
 	release chan error
 }
 
@@ -52,13 +55,13 @@ func newEffect() *effect {
 	return &effect{calls: make(chan call, 16), cancelled: make(chan string, 16)}
 }
 
-func (e *effect) Execute(ctx context.Context, config any, _ map[string]any) (map[string]any, error) {
-	c, ok := config.(notifyConfig)
+func (e *effect) Execute(ctx context.Context, in nodes.Call) (map[string]any, error) {
+	c, ok := in.Config.(notifyConfig)
 	if !ok {
-		return nil, fmt.Errorf("config is %T, want the decoded notifyConfig", config)
+		return nil, fmt.Errorf("config is %T, want the decoded notifyConfig", in.Config)
 	}
 	release := make(chan error, 1)
-	e.calls <- call{to: c.To, release: release}
+	e.calls <- call{to: c.To, key: in.IdempotencyKey, attempt: in.Attempt, release: release}
 	select {
 	case err := <-release:
 		if err != nil {
@@ -130,10 +133,15 @@ func containsAll(s string, parts []string) bool {
 
 func (h harness) publishNotify(t *testing.T, workspaceID, to string) string {
 	t.Helper()
+	return h.publishEffect(t, workspaceID, notifySpec.Type, to)
+}
+
+func (h harness) publishEffect(t *testing.T, workspaceID, nodeType, to string) string {
+	t.Helper()
 	v, err := h.workflows.Publish(t.Context(), workspaceID, workflows.Definition{
 		Nodes: []workflows.Node{
 			{ID: "paid", Type: "trigger", Config: json.RawMessage(`{"event":"com.acme.order.paid"}`)},
-			{ID: "notify", Type: "notify", Config: json.RawMessage(`{"to":"` + to + `"}`)},
+			{ID: "notify", Type: nodeType, Config: json.RawMessage(`{"to":"` + to + `"}`)},
 			{ID: "done", Type: "end"},
 		},
 		Edges: []workflows.Edge{{From: "paid", To: "notify"}, {From: "notify", To: "done"}},
@@ -147,7 +155,7 @@ func (h harness) publishNotify(t *testing.T, workspaceID, to string) string {
 func (h harness) worker(t *testing.T, name string, lease time.Duration) {
 	t.Helper()
 	opts := h.engine.workerOpts
-	opts.Concurrency, opts.BatchSize, opts.Lease, opts.Grace = 2, 2, lease, time.Second
+	opts.Concurrency, opts.BatchSize, opts.Lease, opts.Grace = 1, 1, lease, time.Second
 	log := h.engine.log.With(slog.String("worker", name))
 	w := worker.New(h.engine.runs, h.engine.versions, h.engine.nodes, log, opts)
 
@@ -167,6 +175,26 @@ func (h harness) expireLeases(t *testing.T) {
 	if _, err := h.db.Exec(t.Context(), "UPDATE jobs SET locked_until = now() - interval '1 second' WHERE status = 'running'"); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func (h harness) leaseExtended(t *testing.T, runID string) {
+	t.Helper()
+	const q = "SELECT locked_until FROM jobs WHERE run_id = $1 AND node_id = 'notify'"
+	var claimed, now time.Time
+	if err := h.db.QueryRow(t.Context(), q, runID).Scan(&claimed); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := h.db.QueryRow(t.Context(), q, runID).Scan(&now); err != nil {
+			t.Fatal(err)
+		}
+		if now.After(claimed) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the heartbeat did not extend the lease")
 }
 
 func (h harness) count(t *testing.T, query string, args ...any) int {
@@ -201,25 +229,6 @@ func TestAnEffectRunsThroughItsExecutorWithTheDecodedConfig(t *testing.T) {
 	}
 	if _, ok := r.State.Steps["done"]; !ok {
 		t.Errorf("steps = %+v, want done", r.State.Steps)
-	}
-}
-
-func TestAFailingEffectFailsTheRun(t *testing.T) {
-	fx := newEffect()
-	h := setupWith(t, fx)
-	version := h.publishNotify(t, "ws-a", "ops")
-	h.runWorkers(t)
-	id := h.start(t, "ws-a", version, `{}`)
-
-	fx.next(t).release <- errors.New("mailbox full")
-	r := h.finished(t, "ws-a", id)
-
-	if r.State.Status != kernel.RunFailed || !strings.Contains(r.State.Failure, "mailbox full") {
-		t.Errorf("run = %+v, want failed with the effect's error", r.State)
-	}
-	step := r.State.Steps["notify"]
-	if step.Status != kernel.StepFailed || step.Error == nil || step.Error.Message != "mailbox full" {
-		t.Errorf("notify step = %+v", step)
 	}
 }
 
@@ -266,6 +275,7 @@ func TestTheHeartbeatKeepsALongEffectWithItsWorker(t *testing.T) {
 	h.worker(t, "first", lease)
 	id := h.start(t, "ws-a", version, `{}`)
 	c := fx.next(t)
+	h.leaseExtended(t, id)
 	h.worker(t, "second", lease)
 
 	time.Sleep(4 * lease)

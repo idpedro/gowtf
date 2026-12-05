@@ -4,8 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,14 +15,16 @@ import (
 )
 
 type Config struct {
-	DatabaseURL         string        `env:"DATABASE_URL,required,notEmpty"`
-	HTTPAddr            string        `env:"HTTP_ADDR"                envDefault:":8080"`
-	LogLevel            slog.Level    `env:"LOG_LEVEL"                envDefault:"info"`
-	LogFormat           LogFormat     `env:"LOG_FORMAT"               envDefault:"json"`
-	DBMaxConnsPerModule int32         `env:"DB_MAX_CONNS_PER_MODULE"  envDefault:"4"`
-	ShutdownTimeout     time.Duration `env:"SHUTDOWN_TIMEOUT"         envDefault:"25s"`
-	WorkerConcurrency   int           `env:"WORKER_CONCURRENCY"       envDefault:"4"`
-	WorkerBatchSize     int           `env:"WORKER_BATCH_SIZE"        envDefault:"10"`
+	DatabaseURL                   string        `env:"DATABASE_URL,required,notEmpty"`
+	HTTPAddr                      string        `env:"HTTP_ADDR"                   envDefault:":8080"`
+	LogLevel                      slog.Level    `env:"LOG_LEVEL"                   envDefault:"info"`
+	LogFormat                     LogFormat     `env:"LOG_FORMAT"                  envDefault:"json"`
+	DBMaxConnsPerModule           int32         `env:"DB_MAX_CONNS_PER_MODULE"     envDefault:"4"`
+	ShutdownTimeout               time.Duration `env:"SHUTDOWN_TIMEOUT"            envDefault:"25s"`
+	WorkerConcurrency             int           `env:"WORKER_CONCURRENCY"          envDefault:"4"`
+	WorkerBatchSize               int           `env:"WORKER_BATCH_SIZE"           envDefault:"10"`
+	NodesHTTPAllowPrivateNetworks bool          `env:"NODES_HTTP_ALLOW_PRIVATE_NETWORKS" envDefault:"false"`
+	NodesSMTPAddr                 string        `env:"NODES_SMTP_ADDR"             envDefault:"127.0.0.1:51025"`
 }
 
 type LogFormat string
@@ -64,7 +68,19 @@ func (c Config) validate() error {
 	if c.ShutdownTimeout <= 0 {
 		errs = append(errs, errors.New("SHUTDOWN_TIMEOUT must be positive"))
 	}
+	if !isHostPort(c.NodesSMTPAddr) {
+		errs = append(errs, fmt.Errorf("NODES_SMTP_ADDR must be host:port with a port from 1 to 65535, got %q", c.NodesSMTPAddr))
+	}
 	return errors.Join(errs...)
+}
+
+func isHostPort(s string) bool {
+	host, port, err := net.SplitHostPort(s)
+	if err != nil || host == "" {
+		return false
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	return err == nil && n > 0
 }
 
 func byVariableName(err error) error {

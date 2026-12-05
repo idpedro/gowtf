@@ -24,6 +24,7 @@
 | **Nó effect** | Nó que causa algo fora da engine (HTTP, e-mail). Vira job na fila, com retry e chave de idempotência |
 | **Núcleo puro** | Lógica de decisão sem acesso a banco, fila ou rede (*functional core, imperative shell*) |
 | **Outbox** | Tabela gravada na mesma transação da mudança, lida depois para publicar eventos |
+| **Redrive** | Reabrir uma execução `failed` cujo job está na dead letter, do passo que falhou, com uma série nova de tentativas; decidido por uma pessoa (`gowtf redrive`) |
 | **RunContext** | Estado de uma execução: gatilho, saídas por passo e metadados |
 | **Sideloading** | Resposta com os dados principais e as relações em `included`, normalizadas |
 | **SKIP LOCKED** | Cláusula do Postgres que pula linhas travadas por outras transações |

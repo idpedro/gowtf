@@ -43,7 +43,15 @@ O pacote raiz é tudo que outro módulo enxerga. Ele tem duas partes com donos d
   ```
 
   Isso mantém o teste do consumidor sem dependência do outro módulo: um fake de três linhas basta.
-- `module.go` expõe `Schema`, `Migrations()`, `Deps`, `New(Deps) *Module`, `Health(ctx)`, `Routes(*http.ServeMux)` e, quando existir, `Facade()`. O `internal/app` é o único que chama `New`.
+- `module.go` expõe `Schema`, `Migrations()`, `Deps`, `New(Deps) *Module`, `Health(ctx)`, `Routes(*http.ServeMux)` e, quando existir, `Facade()`. O `internal/app` é o único que chama `New` (e o construtor de [operações de operador](#operações-de-operador), quando o módulo tiver).
+
+## Operações de operador
+
+Uma operação que uma pessoa pede pelo CLI (como o `gowtf redrive`) mora num tipo próprio no pacote raiz do módulo, com o construtor dele: `engine.Operator`, `engine.NewOperator(engine.OperatorDeps{DB, Logger})`. As `Deps` dele têm só o que as operações usam, e o tipo só tem os métodos de operador. O `internal/app` constrói o operador num comando próprio (`internal/app/<comando>.go`), que valida os argumentos antes de ler o ambiente.
+
+- **Por que não o `Module`:** o `Module` é o runtime completo (workers, rotas), e a construção dele exige as facades de que o runtime precisa (o `engine` precisa de `Nodes` e `Versions`). Montá-lo pela metade para um comando deixaria `RunWorkers` à mão com dependências nulas; abrir todos os pools e facades só para uma transação é custo sem uso. Com um tipo separado, o uso errado não compila.
+- **Pool de uma conexão:** um comando que faz uma transação e termina abre o pool do módulo com `MaxConns: 1`, em vez do `DB_MAX_CONNS_PER_MODULE`. Um comando que fizer trabalho concorrente ou em lote abre o que precisar.
+- Quando uma tela do admin chamar a mesma operação, a rota do módulo usa o mesmo tipo, construído com o pool do módulo; a regra continua num lugar só.
 
 ## Dependências entre módulos
 
@@ -67,10 +75,11 @@ identity: fora do grafo (ADR 0010)
 - **Nunca** faça query, join ou foreign key em tabela de outro schema. Referência a outro módulo é um ID simples. Dado de outro módulo chega pela facade dele ou no payload de um evento.
 - **Migrations:** `task db:new MODULE=engine NAME=create_runs`. A tabela de versão do goose fica no schema do módulo (`engine.goose_db_version`), então cada módulo versiona sozinho.
 - **sqlc:** cada módulo com SQL tem uma entrada no `sqlc.yaml` da raiz, com as `migrations/` como schema, as `queries/` como entrada e o código gerado em `internal/store`. `task db:generate` gera; o `task lint` roda `sqlc diff`, então código gerado desatualizado quebra o CI. `uuid` vira `string` e `timestamptz` vira `time.Time`, para que tipos do `pgtype` não vazem do repositório.
+- **Toda query nova tem um índice que a atenda.** Cada `WHERE`, `JOIN` ou subquery correlacionada nova sai do lugar com o índice que ela usa, criado na mesma migration, e o PR mostra o `EXPLAIN (ANALYZE, BUFFERS)` contra um schema descartável com dados semeados em volume (centenas de milhares de linhas). Leitura da tabela inteira só passa com o motivo escrito no PR. Quando o desenho garante uma linha por chave, o índice é `UNIQUE` e leva o nome da regra (`jobs_one_per_node`). Motivo: no PED-19 a subquery do redrive lia `jobs` inteira a cada passo (123 ms com 400 mil jobs, 0,2 ms com o índice), e nem o implementador nem a revisão olharam o plano.
 - **Transações** pertencem ao service. Repositórios aceitam um executor (`pgx.Tx` ou o pool) para participar dela. Uma transação nunca cruza módulos: cada um tem o próprio pool.
 - **Pool:** `DB_MAX_CONNS_PER_MODULE` por módulo. A soma de todos os módulos e processos precisa caber no limite do Postgres.
 - **`search_path` é parâmetro de conexão**, então não funciona atrás de um PgBouncer em modo transação. Se um pooler entrar, o caminho é modo sessão ou SQL com o schema explícito.
-- **Teste de integração** usa `databasetest.Schema(t, <m>.Migrations())`, que migra um schema descartável com nome aleatório e o apaga no fim. O `go test ./...` roda pacotes em paralelo, e um schema por teste evita que dois pacotes disputem as mesmas tabelas. Sem `DATABASE_URL`, o teste é pulado.
+- **Teste de integração** usa `databasetest.Schema(t, <m>.Migrations())`, que migra um schema descartável com nome aleatório e o apaga no fim. O `go test ./...` roda pacotes em paralelo, e um schema por teste evita que dois pacotes disputem as mesmas tabelas. Sem `DATABASE_URL`, o teste é pulado. Do mesmo jeito, `mailpittest.New(t)` dá o Mailpit de dev e pula sem `MAILPIT_URL` (no CI, falha); o teste busca as mensagens pelo `Message-ID` da própria execução e nunca apaga a caixa, porque os pacotes rodam em paralelo. `Arrived` volta assim que chegam as mensagens esperadas; quem afirma que não houve outro envio usa `Exactly`, que depois disso observa a contagem por 1s, senão uma duplicata atrasada passaria.
 - **Migração concorrente é segura.** O `database.Migrate` segura um advisory lock por schema durante a criação do schema e o goose, então duas réplicas rodando `migrate` ao mesmo tempo se enfileiram. Por isso o pool de migração precisa de 2 conexões: uma segura o lock.
 
 ## Workspace e quem está chamando
@@ -86,9 +95,9 @@ identity: fora do grafo (ADR 0010)
 
 ## Nós (`nodes`)
 
-Cada tipo de nó é um subpacote público (`nodes/condition`, `nodes/http`) com `Spec` e executor, registrado explicitamente no `internal/app`, nunca em `init()` (ADR 0007). `nodes` é folha: não importa nenhum módulo, nem o kernel; o engine adapta o registro ao kernel em `engine/internal/plugins`.
+Cada tipo de nó é um subpacote público (`nodes/condition`, `nodes/http`, `nodes/sendmail`) com `Spec` e executor, registrado explicitamente no `internal/app`, nunca em `init()` (ADR 0007). `nodes` é folha: não importa nenhum módulo, nem o kernel; o engine adapta o registro ao kernel em `engine/internal/plugins`.
 
-Todo `internal/modules/nodes/**` segue as regras de pureza do kernel (depguard `compute-nodes` e forbidigo), porque os nós compute rodam dentro do `Advance`. Um nó effect entra como exceção explícita nessa regra, para que esquecer a exceção quebre o lint em vez de liberar I/O num nó compute.
+Todo `internal/modules/nodes/**` segue as regras de pureza do kernel (depguard `compute-nodes` e forbidigo), porque os nós compute rodam dentro do `Advance`. Um nó effect entra como exceção explícita nessa regra, para que esquecer a exceção quebre o lint em vez de liberar I/O num nó compute. Hoje são o `http` e o `sendmail`; o `arch:verify` prova que outro pacote de `nodes` com I/O de rede é recusado e que os dois continuam folha. A exceção é só do depguard: o forbidigo continua valendo, então o effect que precisa do relógio o recebe injetado (`sendmail.Options.Now`). O servidor falso de um effect para os testes fica num subpacote `<tipo>test` (`sendmail/sendmailtest`), coberto pela mesma exceção.
 
 ## Checklist de um módulo novo
 
