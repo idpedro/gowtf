@@ -299,7 +299,7 @@ func (w *Worker) advance(ctx context.Context, job run.Job, g kernel.Graph, state
 		return w.step(g, state, a.step), nil
 	case uncertain:
 		if !w.resends(n) {
-			return w.buryUncertain(g, state, a.step, a.step.Error.Message), nil
+			return w.buryUncertain(g, state, a.step, a.step.Finished, a.step.Error.Message), nil
 		}
 	}
 	reason := a.step.Error.Message
@@ -320,14 +320,14 @@ func (w *Worker) uncertain(ctx context.Context, job run.Job, g kernel.Graph, sta
 	}
 	if spec.OnUncertain == nodes.Fail {
 		log.WarnContext(ctx, "uncertain effect, failing the step without running it")
-		return w.buryUncertain(g, state, kernel.StepResult{NodeID: n.ID, Started: now}, ""), true
+		return w.buryUncertain(g, state, kernel.StepResult{NodeID: n.ID, Started: now}, now, ""), true
 	}
 	log.InfoContext(ctx, "uncertain effect, running it again")
 	return nil, false
 }
 
-func (w *Worker) buryUncertain(g kernel.Graph, state kernel.RunState, step kernel.StepResult, cause string) buriedUncertain {
-	final := w.step(g, state, failed(step, w.now(), UncertainEffect))
+func (w *Worker) buryUncertain(g kernel.Graph, state kernel.RunState, step kernel.StepResult, finished time.Time, cause string) buriedUncertain {
+	final := w.step(g, state, failed(step, finished, UncertainEffect))
 	return buriedUncertain{cause: cause, after: final.after, cmds: final.cmds}
 }
 

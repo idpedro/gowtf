@@ -29,6 +29,18 @@ func (f executorFunc) Execute(ctx context.Context, call nodes.Call) (map[string]
 	return f(ctx, call)
 }
 
+// ticking moves one second forward on every read, so two reads never return the same instant.
+type ticking struct {
+	now   time.Time
+	reads []time.Time
+}
+
+func (c *ticking) read() time.Time {
+	c.now = c.now.Add(time.Second)
+	c.reads = append(c.reads, c.now)
+	return c.now
+}
+
 type fixture struct {
 	worker *Worker
 	graph  kernel.Graph
@@ -129,4 +141,39 @@ func outcomeName(t *testing.T, out outcome) string {
 		return fmt.Sprintf("advanced to %s", o.after.Status)
 	}
 	return fmt.Sprintf("%T", out)
+}
+
+func TestAnUncertainErrorIsBuriedAtTheInstantTheStepFinished(t *testing.T) {
+	clock := &ticking{now: time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)}
+	var returned int
+	exec := executorFunc(func(context.Context, nodes.Call) (map[string]any, error) {
+		returned = len(clock.reads)
+		return nil, nodes.Uncertain(errors.New("connection reset after the message"))
+	})
+	f := newFixture(t, nodes.Fail, exec, clock.read)
+
+	out, ok := f.advance(t).(buriedUncertain)
+	if !ok {
+		t.Fatalf("outcome = %T, want buriedUncertain", out)
+	}
+
+	step := out.after.Steps["notify"]
+	if finished := clock.reads[returned]; !step.Finished.Equal(finished) {
+		t.Errorf("step finished at %s, want %s, the first reading after the executor returned", step.Finished, finished)
+	}
+}
+
+func TestAnUncertainClaimIsBuriedAtTheInstantItFailsTheStep(t *testing.T) {
+	clock := &ticking{now: time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)}
+	f := newFixture(t, nodes.Fail, failing(errors.New("must not run")), clock.read)
+	f.job.Uncertain = true
+
+	out, ok := f.advance(t).(buriedUncertain)
+	if !ok {
+		t.Fatalf("outcome = %T, want buriedUncertain", out)
+	}
+
+	if step := out.after.Steps["notify"]; !step.Finished.Equal(step.Started) {
+		t.Errorf("step ran from %s to %s, want both at the instant the claim failed it", step.Started, step.Finished)
+	}
 }
