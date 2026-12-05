@@ -25,6 +25,8 @@ func TestTheExitCodeTellsAUsageErrorFromAFailure(t *testing.T) {
 		{name: "redrive without arguments", args: []string{"redrive"}, code: 2, stderr: usage},
 		{name: "redrive without a workspace", args: []string{"redrive", "run-1"}, code: 2, stderr: usage},
 		{name: "redrive that fails", args: []string{"redrive", "--workspace", "acme", "run-1"}, code: 1, stderr: "exited with error"},
+		{name: "redrive with the run id first that fails", args: []string{"redrive", "run-1", "--workspace", "acme"}, code: 1, stderr: "exited with error"},
+		{name: "redrive with a run id on each side of the workspace", args: []string{"redrive", "run-1", "--workspace", "acme", "run-2"}, code: 2, stderr: usage},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

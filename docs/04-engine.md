@@ -506,6 +506,8 @@ O serviço de e-mail fica fora do ar por duas horas, e trezentas execuções de 
 gowtf redrive --workspace acme <run-id>
 ```
 
+O `--workspace` pode vir antes ou depois do `<run-id>`. O pacote `flag` para no primeiro argumento posicional, então o comando separa o id e continua lendo flags no resto. Falta de `--workspace`, falta de id ou mais de um id é erro de uso (código 2).
+
 O comando só precisa do banco: abre o pool do `engine`, sem worker, e chama `Operator.Redrive(ctx, workspaceID, runID)`, que devolve o nó reaberto. O `engine.Operator` é a superfície das operações de operador, construída só com o pool e o logger (`engine.NewOperator`); ele não tem `RunWorkers`, então o CLI não consegue montar um runtime pela metade ([Módulos](conventions/modules.md#operações-de-operador)). A tela do admin, quando chegar, chama a mesma função.
 
 ### O que reabre
@@ -533,6 +535,8 @@ Uma transação, com tudo validado antes da primeira escrita:
 1. Lê a run (filtrada pelo workspace; outro workspace e id inexistente dão `ErrRunNotFound`) e o job `dead` dela.
 2. Sem job na dead letter, recusa: run que não falhou dá `ErrRunNotFailed`, e run `failed` sem job `dead` (erro definitivo, resultado recusado, versão que não roda) dá `ErrNotRedrivable`. A busca do job devolve se achou (`deadJob` → `(Job, bool, error)`), e o "não achou" vira `run.ErrNotDead`, sem depender de o kernel recusar um nó vazio.
 3. O kernel decide: `RunState.Reopen(nodeID)` só reabre run `failed` que tem o passo daquele nó falho. O passo falho é a estrutura que diz qual nó causou a falha; o texto do `Failure` não é lido. Run que não falhou dá `ErrRunNotFailed`; run que falhou em outro nó dá `ErrNotRedrivable`. O estado reaberto volta a `running`, esperando o nó, sem o `Failure`, sem o `FinishedAt` e sem o passo falho no mapa `Steps`.
+
+   O `ErrNotRedrivable` embrulha a causa (`run.ErrNotDead` ou `kernel.ErrNotFailedOnNode`), para que quem usa o comando saiba se faltou o job na dead letter ou se o job enterrado é o de início, que não tem nó. Os outros dois erros têm uma causa só e voltam sem embrulho.
 4. Grava a run reaberta com `UPDATE ... WHERE status = 'failed'`.
 5. Devolve o job a `pending`, para agora, com `WHERE status = 'dead'`: `attempt = 1`, `released = 0`, `last_error` vazio, `redrive + 1` e `redrive_token = lease_token`. O `last_error` é da série anterior; o da série nova chega com o primeiro erro dela.
 
@@ -559,6 +563,8 @@ Antes do redrive, `step_executions` tinha um passo por nó e só recebia inserç
 A alternativa, guardar só o resultado final e deixar a falha apenas como tentativa, obrigaria a apagar ou a deixar de gravar o passo falho que os retries e o efeito incerto já gravam, e a falha sumiria do `step_executions`.
 
 **Vale o passo da série atual.** A série de um nó é o `redrive` do job dele, e a leitura do estado (`ListSteps`) só traz o passo cujo `redrive` é o do job do nó; um nó sem job (compute, fim, que rodam dentro do `Advance`) só tem a série 0. Assim, enquanto a run reaberta espera o nó, o passo falho da série antiga não aparece, e o estado lido bate com o que o `Reopen` montou.
+
+**Um job por nó em cada run.** O grafo é um DAG (validado na publicação), então o `Advance` pede cada nó uma vez só por run, e o retry, o release e o redrive atualizam o mesmo job em vez de criar outro; o job de início é o único sem `node_id`. O índice único `jobs_one_per_node (run_id, node_id) NULLS NOT DISTINCT` impõe isso, também para o job de início, e é por ele que o `ListSteps` acha o job de cada nó. A leitura do estado roda em todo job pego da fila, e sem o índice cada passo da run varreria a tabela `jobs` inteira, que guarda também os jobs terminados. Um `enqueue` que violasse o índice receberia o erro do banco, e a transação do commit voltaria inteira. Os ramos paralelos (M5) não mudam isso: num DAG, cada nó continua sendo pedido uma vez por run.
 
 A regra fica na query, e não no kernel ou no repositório, porque a série é um dado da tabela `jobs`: o kernel não conhece jobs, e um filtro em Go sobre o estado (a versão anterior descartava o passo do nó que a run espera) não cobre a run que sai do `running` sem passo novo. O caso concreto é a run reaberta que aborta enquanto espera o nó, por exemplo porque um deploy tirou o tipo do nó do registro e a versão não roda mais: ela termina `failed` com o motivo da versão, sem passo do nó. Com o filtro pelo `current_node`, o passo falho da série antiga voltaria a aparecer como se fosse a causa; com o filtro pela série, ele fica só no histórico.
 

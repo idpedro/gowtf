@@ -1153,3 +1153,34 @@ func TestARunHasAtMostOneJobInTheDeadLetter(t *testing.T) {
 		t.Fatalf("a second dead job in the run: err = %v, want a unique violation", err)
 	}
 }
+
+func TestARunHasOneJobPerNode(t *testing.T) {
+	s, db := setup(t)
+	id, _ := effectJob(t, s, "ws-a")
+	insert := func(nodeID *string) error {
+		_, err := db.Exec(t.Context(), "INSERT INTO jobs (workspace_id, run_id, node_id) VALUES ('ws-a', $1, $2)", id, nodeID)
+		return err
+	}
+	notify, other := "notify", "audit"
+
+	for _, tt := range []struct {
+		name string
+		node *string
+	}{
+		{"a second job for the node", &notify},
+		{"a second start job", nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var pgErr *pgconn.PgError
+			if err := insert(tt.node); !errors.As(err, &pgErr) || pgErr.Code != uniqueViolation {
+				t.Fatalf("err = %v, want a unique violation", err)
+			}
+		})
+	}
+	if err := insert(&other); err != nil {
+		t.Errorf("a job for another node of the run: %v", err)
+	}
+	if n := count(t, db, "SELECT count(*) FROM jobs WHERE run_id = $1", id); n != 3 {
+		t.Errorf("jobs of the run = %d, want the start job, notify and audit", n)
+	}
+}
